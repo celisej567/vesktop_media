@@ -4,20 +4,27 @@
 #include <EGL/eglext.h>
 #include <GLES2/gl2.h>
 #include <GLES2/gl2ext.h>
-#include <drm/drm.h>
-#include <drm/drm_fourcc.h>
+#include <drm.h>
+#include <drm_fourcc.h>
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <map>
+#include <mutex>
+#include <optional>
+#include <utility>
 #include <string>
 
 #include "common/log.h"
 #include "common/platform.h"
+#include "video/cuda_nv12.h"
 
 namespace vv {
 
@@ -75,6 +82,7 @@ namespace {
     X(glDisable)                                                                                                       \
     X(glDrawArrays)                                                                                                    \
     X(glPixelStorei)                                                                                                   \
+    X(glFinish)                                                                                                        \
     X(glReadPixels)
 
 struct EglApi {
@@ -85,6 +93,7 @@ struct EglApi {
     PFNEGLQUERYDEVICESEXTPROC eglQueryDevicesEXT = nullptr;
     PFNEGLQUERYDEVICESTRINGEXTPROC eglQueryDeviceStringEXT = nullptr;
     PFNEGLGETPLATFORMDISPLAYEXTPROC eglGetPlatformDisplayEXT = nullptr;
+    PFNEGLQUERYDMABUFFORMATSEXTPROC eglQueryDmaBufFormatsEXT = nullptr;
     PFNEGLQUERYDMABUFMODIFIERSEXTPROC eglQueryDmaBufModifiersEXT = nullptr;
     PFNEGLCREATEIMAGEKHRPROC eglCreateImageKHR = nullptr;
     PFNEGLDESTROYIMAGEKHRPROC eglDestroyImageKHR = nullptr;
@@ -116,6 +125,7 @@ const EglApi* Api()
         a->eglQueryDevicesEXT = reinterpret_cast<PFNEGLQUERYDEVICESEXTPROC>(proc("eglQueryDevicesEXT"));
         a->eglQueryDeviceStringEXT = reinterpret_cast<PFNEGLQUERYDEVICESTRINGEXTPROC>(proc("eglQueryDeviceStringEXT"));
         a->eglGetPlatformDisplayEXT = reinterpret_cast<PFNEGLGETPLATFORMDISPLAYEXTPROC>(proc("eglGetPlatformDisplayEXT"));
+        a->eglQueryDmaBufFormatsEXT = reinterpret_cast<PFNEGLQUERYDMABUFFORMATSEXTPROC>(proc("eglQueryDmaBufFormatsEXT"));
         a->eglQueryDmaBufModifiersEXT = reinterpret_cast<PFNEGLQUERYDMABUFMODIFIERSEXTPROC>(proc("eglQueryDmaBufModifiersEXT"));
         a->eglCreateImageKHR = reinterpret_cast<PFNEGLCREATEIMAGEKHRPROC>(proc("eglCreateImageKHR"));
         a->eglDestroyImageKHR = reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>(proc("eglDestroyImageKHR"));
@@ -129,6 +139,7 @@ const EglApi* Api()
         VV_EGL_FUNCTIONS(VV_CHECK)
         VV_GL_FUNCTIONS(VV_CHECK)
         VV_CHECK(eglGetPlatformDisplayEXT)
+        VV_CHECK(eglQueryDmaBufFormatsEXT)
         VV_CHECK(eglQueryDmaBufModifiersEXT)
         VV_CHECK(eglCreateImageKHR)
         VV_CHECK(eglDestroyImageKHR)
@@ -137,6 +148,20 @@ const EglApi* Api()
         return ok ? a : nullptr;
     }();
     return api;
+}
+
+std::mutex modesMutex;
+std::vector<EglDmaBufMode> modes;
+
+void RecordMode(const std::string& node, uint32_t fourcc, uint64_t modifier, bool externalOnly, bool frameRead)
+{
+    std::lock_guard lock(modesMutex);
+    auto previous = std::find_if(modes.begin(), modes.end(), [&](const auto& mode) {
+        return mode.renderNode == node && mode.fourcc == fourcc && mode.modifier == modifier && mode.frameRead == frameRead;
+    });
+    if (previous != modes.end()) modes.erase(previous);
+    if (modes.size() == 256) modes.erase(modes.begin());
+    modes.push_back({node, fourcc, modifier, externalOnly, frameRead});
 }
 
 bool HasExtension(const char* list, const char* name)
@@ -164,7 +189,7 @@ precision highp float;
 uniform samplerExternalOES frame;
 uniform vec2 size;   // the frame in pixels
 uniform vec2 origin; // the plane's corner in the target
-uniform int plane;   // 0 Y, 1 U, 2 V
+uniform int plane;   // 0 Y, 1 U, 2 V, 3 UV
 vec3 at(float x, float y) {
     return floor(texture2D(frame, (vec2(min(x, size.x - 1.0), min(y, size.y - 1.0)) + 0.5) / size).rgb * 255.0 + 0.5);
 }
@@ -172,9 +197,9 @@ float luma(float x, float y) {
     vec3 c = at(x, y);
     return floor((66.0 * c.r + 129.0 * c.g + 25.0 * c.b + 4224.0) / 256.0);
 }
-float chroma(float x, float y) {
+float chroma(float x, float y, int component) {
     vec3 c = (at(2.0 * x, 2.0 * y) + at(2.0 * x + 1.0, 2.0 * y) + at(2.0 * x, 2.0 * y + 1.0) + at(2.0 * x + 1.0, 2.0 * y + 1.0)) * 0.25;
-    float v = plane == 1 ? -9714.0 * c.r - 19070.0 * c.g + 28784.0 * c.b : 28784.0 * c.r - 24103.0 * c.g - 4681.0 * c.b;
+    float v = component == 1 ? -9714.0 * c.r - 19070.0 * c.g + 28784.0 * c.b : 28784.0 * c.r - 24103.0 * c.g - 4681.0 * c.b;
     return clamp(floor(v / 65536.0 + 128.5), 0.0, 255.0);
 }
 void main() {
@@ -182,7 +207,11 @@ void main() {
     float x = p.x * 4.0;
     vec4 o;
     if (plane == 0) o = vec4(luma(x, p.y), luma(x + 1.0, p.y), luma(x + 2.0, p.y), luma(x + 3.0, p.y));
-    else o = vec4(chroma(x, p.y), chroma(x + 1.0, p.y), chroma(x + 2.0, p.y), chroma(x + 3.0, p.y));
+    else if (plane == 3)
+        o = vec4(chroma(x / 2.0, p.y, 1), chroma(x / 2.0, p.y, 2),
+                 chroma(x / 2.0 + 1.0, p.y, 1), chroma(x / 2.0 + 1.0, p.y, 2));
+    else o = vec4(chroma(x, p.y, plane), chroma(x + 1.0, p.y, plane),
+                  chroma(x + 2.0, p.y, plane), chroma(x + 3.0, p.y, plane));
     gl_FragColor = o / 255.0;
 }
 )";
@@ -196,11 +225,16 @@ struct EglDmaBuf::Impl {
     EGLSurface surface = EGL_NO_SURFACE; // without EGL_KHR_surfaceless_context
     bool current = false;
     bool loggedFirst = false;
+    bool deviceNodeKnown = false;
+    std::optional<std::pair<uint32_t, uint64_t>> lastReadMode;
 
     // GL objects, made by the thread that reads
     GLuint program = 0, target = 0, framebuffer = 0;
     GLint uSize = -1, uOrigin = -1, uPlane = -1, uFrame = -1;
     int targetWidth = 0, targetHeight = 0;
+    int cudaWidth = 0, cudaHeight = 0;
+    std::chrono::steady_clock::time_point cudaRetryAt{};
+    CudaCapture cuda;
 
     struct Image {
         EGLImageKHR image = EGL_NO_IMAGE_KHR;
@@ -208,11 +242,12 @@ struct EglDmaBuf::Impl {
         uint32_t format = 0;
         uint64_t modifier = 0;
         int width = 0, height = 0;
-        uint32_t offset = 0, stride = 0;
+        std::vector<Plane> planes;
     };
     std::map<int, Image> images; // by the buffer's first plane fd
 
     // explicit sync: the DRM node (render node of the EGL device) and the sync objects imported from buffer fds
+    std::vector<EGLint> dmaBufFormats;
     std::string drmNode;
     int drmFd = -1;
     int explicitSync = -1; // unknown
@@ -220,10 +255,14 @@ struct EglDmaBuf::Impl {
 
     static int Ioctl(int fd, unsigned long request, void* arg)
     {
-        int r;
-        do r = ioctl(fd, request, arg);
-        while (r == -1 && (errno == EINTR || errno == EAGAIN));
-        return r;
+        // The wait ioctl carries an absolute deadline. Cap retries as well:
+        // a driver returning EAGAIN without blocking can otherwise spin forever.
+        constexpr unsigned maxAttempts = 4;
+        for (unsigned attempt = 1; ; ++attempt) {
+            const int result = ioctl(fd, request, arg);
+            if (result != -1 || (errno != EINTR && errno != EAGAIN) || attempt == maxAttempts)
+                return result;
+        }
     }
 
     uint32_t SyncObj(int fd)
@@ -309,7 +348,7 @@ struct EglDmaBuf::Impl {
     {
         auto& image = images[planes[0].fd];
         if (image.image != EGL_NO_IMAGE_KHR && image.format == format && image.modifier == modifier && image.width == width &&
-            image.height == height && image.offset == planes[0].offset && image.stride == planes[0].stride)
+            image.height == height && image.planes == planes)
             return &image;
         DestroyImage(image);
 
@@ -323,7 +362,7 @@ struct EglDmaBuf::Impl {
         static const EGLint kModHi[] = {EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, EGL_DMA_BUF_PLANE1_MODIFIER_HI_EXT,
                                         EGL_DMA_BUF_PLANE2_MODIFIER_HI_EXT, EGL_DMA_BUF_PLANE3_MODIFIER_HI_EXT};
         std::vector<EGLint> attribs = {EGL_WIDTH, width, EGL_HEIGHT, height, EGL_LINUX_DRM_FOURCC_EXT, static_cast<EGLint>(format)};
-        for (size_t i = 0; i < planes.size() && i < 4; i++) {
+        for (size_t i = 0; i < planes.size(); i++) {
             attribs.insert(attribs.end(), {kFd[i], planes[i].fd, kOffset[i], static_cast<EGLint>(planes[i].offset), kPitch[i],
                                            static_cast<EGLint>(planes[i].stride)});
             if (modifier != DRM_FORMAT_MOD_INVALID)
@@ -349,8 +388,7 @@ struct EglDmaBuf::Impl {
         image.modifier = modifier;
         image.width = width;
         image.height = height;
-        image.offset = planes[0].offset;
-        image.stride = planes[0].stride;
+        image.planes = planes;
         return &image;
     }
 };
@@ -382,6 +420,8 @@ bool EglDmaBuf::Init()
 
     // The GPU's own display (EGL_EXT_platform_device), the first device with a DRM render node; else Mesa's
     // surfaceless platform. Both need no window system
+    const char* requestedNode = std::getenv("VESKTOP_MEDIA_CAPTURE_DRM_DEVICE");
+    if (requestedNode && !*requestedNode) requestedNode = nullptr;
     if (api->eglQueryDevicesEXT && api->eglQueryDeviceStringEXT) {
         EGLDeviceEXT devices[16];
         EGLint count = 0;
@@ -390,17 +430,18 @@ bool EglDmaBuf::Init()
                 const char* node = HasExtension(api->eglQueryDeviceStringEXT(devices[i], EGL_EXTENSIONS), "EGL_EXT_device_drm_render_node")
                                        ? api->eglQueryDeviceStringEXT(devices[i], EGL_DRM_RENDER_NODE_FILE_EXT)
                                        : nullptr;
-                if (!node) continue;
+                if (!node || (requestedNode && std::strcmp(requestedNode, node) != 0)) continue;
                 EGLDisplay d = api->eglGetPlatformDisplayEXT(EGL_PLATFORM_DEVICE_EXT, devices[i], nullptr);
                 if (d != EGL_NO_DISPLAY && api->eglInitialize(d, nullptr, nullptr)) {
                     m.display = d;
                     m.drmNode = node;
+                    m.deviceNodeKnown = true;
                     VV_LOGI("dmabuf", "EGL device %s", node);
                 }
             }
         }
     }
-    if (m.display == EGL_NO_DISPLAY) {
+    if (m.display == EGL_NO_DISPLAY && !requestedNode) {
         EGLDisplay d = api->eglGetPlatformDisplayEXT(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, nullptr);
         if (d != EGL_NO_DISPLAY && api->eglInitialize(d, nullptr, nullptr)) {
             m.display = d;
@@ -409,7 +450,7 @@ bool EglDmaBuf::Init()
         }
     }
     if (m.display == EGL_NO_DISPLAY) {
-        VV_LOGW("dmabuf", "no EGL display");
+        VV_LOGW("dmabuf", "no EGL display for %s", requestedNode ? requestedNode : "the default device");
         return false;
     }
     const char* ext = api->eglQueryString(m.display, EGL_EXTENSIONS);
@@ -417,6 +458,19 @@ bool EglDmaBuf::Init()
         VV_LOGW("dmabuf", "EGL has no DMA-BUF import with modifiers");
         return false;
     }
+    EGLint formatCount = 0;
+    if (!api->eglQueryDmaBufFormatsEXT(m.display, 0, nullptr, &formatCount) || formatCount <= 0) {
+        VV_LOGW("dmabuf", "EGL returned no DMA-BUF formats");
+        return false;
+    }
+    m.dmaBufFormats.resize(formatCount);
+    EGLint formatsWritten = 0;
+    if (!api->eglQueryDmaBufFormatsEXT(m.display, formatCount, m.dmaBufFormats.data(), &formatsWritten) ||
+        formatsWritten <= 0 || formatsWritten > formatCount) {
+        VV_LOGW("dmabuf", "EGL DMA-BUF format query failed");
+        return false;
+    }
+    m.dmaBufFormats.resize(formatsWritten);
     if (!api->eglBindAPI(EGL_OPENGL_ES_API)) return false;
     const EGLint contextAttribs[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
     EGLConfig config = nullptr;
@@ -435,26 +489,50 @@ bool EglDmaBuf::Init()
     return true;
 }
 
+std::vector<EglDmaBufMode> EglDmaBufModes()
+{
+    std::lock_guard lock(modesMutex);
+    return modes;
+}
+
 std::vector<uint64_t> EglDmaBuf::Modifiers(uint32_t drmFormat) const
 {
     auto& m = *impl_;
-    std::vector<uint64_t> mods;
+    const auto format = static_cast<EGLint>(drmFormat);
+    if (std::find(m.dmaBufFormats.begin(), m.dmaBufFormats.end(), format) == m.dmaBufFormats.end())
+        return {};
+
     EGLint count = 0;
-    if (m.api && m.api->eglQueryDmaBufModifiersEXT(m.display, static_cast<EGLint>(drmFormat), 0, nullptr, nullptr, &count) && count > 0) {
-        mods.resize(count);
-        m.api->eglQueryDmaBufModifiersEXT(m.display, static_cast<EGLint>(drmFormat), count, reinterpret_cast<EGLuint64KHR*>(mods.data()),
-                                          nullptr, &count);
-        mods.resize(count);
+    const auto query = m.api->eglQueryDmaBufModifiersEXT;
+    if (!query(m.display, format, 0, nullptr, nullptr, &count) || count < 0) {
+        VV_LOGW("dmabuf", "EGL modifier query failed for fourcc 0x%x", drmFormat);
+        return {};
     }
-    if (mods.empty()) mods.push_back(DRM_FORMAT_MOD_INVALID);
-    return mods;
+    if (count == 0) return {DRM_FORMAT_MOD_INVALID};
+
+    std::vector<EGLuint64KHR> modifiers(count);
+    std::vector<EGLBoolean> externalOnly(count);
+    EGLint written = 0;
+    if (!query(m.display, format, count, modifiers.data(), externalOnly.data(), &written) ||
+        written <= 0 || written > count) {
+        VV_LOGW("dmabuf", "EGL modifier list failed for fourcc 0x%x", drmFormat);
+        return {};
+    }
+    // Capture samples GL_TEXTURE_EXTERNAL_OES, so external-only entries are usable here.
+    VV_LOGI("dmabuf", "EGL fourcc 0x%x declares %d modifiers, %td external-only", drmFormat, written,
+            std::count(externalOnly.begin(), externalOnly.begin() + written, EGL_TRUE));
+    for (EGLint i = 0; i < written; ++i)
+        RecordMode(m.deviceNodeKnown ? m.drmNode : std::string{}, drmFormat, modifiers[i], externalOnly[i] == EGL_TRUE, false);
+    return {modifiers.begin(), modifiers.begin() + written};
 }
 
-webrtc::scoped_refptr<webrtc::I420Buffer> EglDmaBuf::ReadI420(uint32_t drmFormat, uint64_t modifier, int width, int height,
-                                                              const std::vector<Plane>& planes)
+webrtc::scoped_refptr<webrtc::VideoFrameBuffer> EglDmaBuf::ReadFrame(uint32_t drmFormat, uint64_t modifier, int width, int height,
+                                                              const std::vector<Plane>& planes, bool cudaConsumer, ReadTiming* timing)
 {
+    using Clock = std::chrono::steady_clock;
+    const auto started = timing ? Clock::now() : Clock::time_point{};
     auto& m = *impl_;
-    if (planes.empty() || width < 2 || height < 2 || !m.MakeCurrent()) return nullptr;
+    if (planes.empty() || planes.size() > 4 || width < 2 || height < 2 || !m.MakeCurrent()) return nullptr;
     auto* api = m.api;
     auto* image = m.Import(drmFormat, modifier, width, height, planes);
     if (!image) return nullptr;
@@ -463,6 +541,8 @@ webrtc::scoped_refptr<webrtc::I420Buffer> EglDmaBuf::ReadI420(uint32_t drmFormat
     int p = (w + 7) / 8;
     int tw = 2 * p, th = h + h / 2;
     if (tw != m.targetWidth || th != m.targetHeight) {
+        m.cuda.Unbind();
+        m.cudaWidth = m.cudaHeight = 0;
         api->glBindTexture(GL_TEXTURE_2D, m.target);
         api->glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tw, th, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
         api->glBindFramebuffer(GL_FRAMEBUFFER, m.framebuffer);
@@ -487,17 +567,68 @@ webrtc::scoped_refptr<webrtc::I420Buffer> EglDmaBuf::ReadI420(uint32_t drmFormat
     struct Region {
         int plane, x, y, w, h;
     };
-    const Region regions[] = {{0, 0, 0, tw, h}, {1, 0, h, p, h / 2}, {2, p, h, p, h / 2}};
-    for (auto& r : regions) {
+    auto draw = [&](const Region& r) {
         api->glViewport(r.x, r.y, r.w, r.h);
         api->glUniform1i(m.uPlane, r.plane);
         api->glUniform2f(m.uOrigin, static_cast<float>(r.x), static_cast<float>(r.y));
         api->glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    };
+    auto recordRead = [&] {
+        const auto mode = std::pair{drmFormat, modifier};
+        if (mode != m.lastReadMode) {
+            RecordMode(m.deviceNodeKnown ? m.drmNode : std::string{}, drmFormat, modifier, false, true);
+            m.lastReadMode = mode;
+        }
+        if (!m.loggedFirst) {
+            m.loggedFirst = true;
+            VV_LOGI("dmabuf", "first frame read: %dx%d, format 0x%x, modifier 0x%llx, %zu planes", width, height, drmFormat,
+                    static_cast<unsigned long long>(modifier), planes.size());
+        }
+    };
+    const bool useCuda = cudaConsumer && w % 4 == 0 && CudaCaptureEnabled();
+    if (!useCuda && m.cudaWidth) {
+        m.cuda.Unbind();
+        m.cudaWidth = m.cudaHeight = 0;
+        m.cudaRetryAt = {};
+        VV_LOGI("dmabuf", "I420 capture active (%dx%d)", w, h);
     }
+    if (useCuda && Clock::now() >= m.cudaRetryAt) {
+        bool cudaFailed = false;
+        if (w != m.cudaWidth || h != m.cudaHeight) {
+            cudaFailed = !m.cuda.Bind(m.target, w, h);
+            m.cudaWidth = w;
+            m.cudaHeight = h;
+            if (!cudaFailed) VV_LOGI("dmabuf", "CUDA NV12 capture active (%dx%d)", w, h);
+        }
+        if (!cudaFailed) {
+            draw({0, 0, 0, tw, h});
+            draw({3, 0, h, tw, h / 2});
+            if (api->glGetError() == GL_NO_ERROR) {
+                if (auto frame = m.cuda.Copy()) {
+                    recordRead();
+                    if (timing) timing->submissionUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                        Clock::now() - started).count();
+                    return frame;
+                }
+            }
+            // The producer may reuse this DMA-BUF immediately after ReadFrame.
+            api->glFinish();
+            cudaFailed = true;
+        }
+        if (cudaFailed) {
+            m.cuda.Reset();
+            m.cudaWidth = m.cudaHeight = 0;
+            m.cudaRetryAt = Clock::now() + std::chrono::seconds(5);
+            VV_LOGW("dmabuf", "CUDA capture unavailable, using I420 readback");
+        }
+    }
+    const Region regions[] = {{0, 0, 0, tw, h}, {1, 0, h, p, h / 2}, {2, p, h, p, h / 2}};
+    for (const auto& r : regions) draw(r);
 
     // read straight into the planes: their strides are the packed rows
     auto buffer = webrtc::I420Buffer::Create(w, h, 8 * p, 4 * p, 4 * p);
     api->glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    const auto submitted = timing ? Clock::now() : Clock::time_point{};
     api->glReadPixels(0, 0, tw, h, GL_RGBA, GL_UNSIGNED_BYTE, buffer->MutableDataY());
     api->glReadPixels(0, h, p, h / 2, GL_RGBA, GL_UNSIGNED_BYTE, buffer->MutableDataU());
     api->glReadPixels(p, h, p, h / 2, GL_RGBA, GL_UNSIGNED_BYTE, buffer->MutableDataV());
@@ -505,11 +636,14 @@ webrtc::scoped_refptr<webrtc::I420Buffer> EglDmaBuf::ReadI420(uint32_t drmFormat
         VV_LOGE("dmabuf", "GL error 0x%x reading a frame", e);
         return nullptr;
     }
-    if (!m.loggedFirst) {
-        m.loggedFirst = true;
-        VV_LOGI("dmabuf", "first frame read: %dx%d, format 0x%x, modifier 0x%llx, %zu planes", width, height, drmFormat,
-                static_cast<unsigned long long>(modifier), planes.size());
+    if (timing) {
+        using std::chrono::duration_cast;
+        using std::chrono::microseconds;
+        timing->submissionUs = duration_cast<microseconds>(submitted - started).count();
+        timing->readbackUs = duration_cast<microseconds>(Clock::now() - submitted).count();
+        timing->readbackBytes = static_cast<uint64_t>(8 * p) * h + 2 * static_cast<uint64_t>(4 * p) * (h / 2);
     }
+    recordRead();
     return buffer;
 }
 
@@ -588,6 +722,8 @@ void EglDmaBuf::Release()
     for (auto& [fd, image] : m.images) m.DestroyImage(image);
     m.images.clear();
     if (m.program) m.api->glDeleteProgram(m.program);
+    m.cuda.Unbind();
+    m.cudaWidth = m.cudaHeight = 0;
     if (m.target) m.api->glDeleteTextures(1, &m.target);
     if (m.framebuffer) m.api->glDeleteFramebuffers(1, &m.framebuffer);
     m.program = m.target = m.framebuffer = 0;

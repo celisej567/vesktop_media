@@ -10,9 +10,20 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace vv {
+
+struct EglDmaBufMode {
+    std::string renderNode;
+    uint32_t fourcc;
+    uint64_t modifier;
+    bool externalOnly;
+    bool frameRead;
+};
+
+std::vector<EglDmaBufMode> EglDmaBufModes();
 
 class EglDmaBuf {
 public:
@@ -20,6 +31,7 @@ public:
         int fd;
         uint32_t offset;
         uint32_t stride;
+        bool operator==(const Plane&) const = default;
     };
 
     EglDmaBuf();
@@ -29,12 +41,18 @@ public:
 
     // Creates the display and context; leaves no context current on the calling thread
     bool Init();
-    // The modifiers the GPU can import for a DRM format; DRM_FORMAT_MOD_INVALID (implicit) only when it lists none
+    // EGL-declared modifiers, or an implicit modifier for a listed format with no explicit modifiers.
+    // Empty when EGL does not advertise the format or a query failed.
     std::vector<uint64_t> Modifiers(uint32_t drmFormat) const;
-    // The frame as I420 (even width and height, at most the frame's). Makes the context current on the calling
-    // thread. Null on failure
-    webrtc::scoped_refptr<webrtc::I420Buffer> ReadI420(uint32_t drmFormat, uint64_t modifier, int width, int height,
-                                                       const std::vector<Plane>& planes);
+    struct ReadTiming {
+        int64_t submissionUs = 0;
+        int64_t readbackUs = 0;
+        uint64_t readbackBytes = 0;
+    };
+
+    // Makes the context current on the calling thread and returns an owned frame. Null on failure.
+    webrtc::scoped_refptr<webrtc::VideoFrameBuffer> ReadFrame(uint32_t drmFormat, uint64_t modifier, int width, int height,
+                                                       const std::vector<Plane>& planes, bool cudaConsumer, ReadTiming* timing = nullptr);
     // Forgets the imported image of a buffer, or the sync object of one of its sync fds (the stream removed it)
     void Forget(int fd);
 

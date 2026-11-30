@@ -1,5 +1,5 @@
 # Windows acceptance test (scripts/test.sh on Linux): tools/fake-sfu.js against build\out\vesktop_media.node under
-# Electron. The cases that need Linux (PulseAudio soundshare, PipeWire screens) or the ffmpeg CLI are not run.
+# Electron. The Linux-only cases (PulseAudio soundshare and PipeWire screens) are not run.
 param([string]$Module = 'build\out\vesktop_media.node')
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path -Parent $PSScriptRoot)
@@ -77,6 +77,34 @@ try {
             Write-Host "== receive $codec video"
             Check 'inbound video|video sink' @('--seconds', '3', '--recv-video', $codec) | Out-Null
         }
+        $oldDecoder = $env:VESKTOP_MEDIA_DECODER
+        $oldDecoderDevice = $env:VESKTOP_MEDIA_DECODER_DEVICE
+        $oldPackedFormat = $env:VESKTOP_MEDIA_TEST_PACKED_FORMAT
+        $oldReadback = $env:VESKTOP_MEDIA_TEST_READBACK
+        try {
+            $env:VESKTOP_MEDIA_DECODER = 'software'
+            $env:VESKTOP_MEDIA_TEST_PACKED_FORMAT = 'I420'
+            $env:VESKTOP_MEDIA_TEST_READBACK = 'none'
+            foreach ($codec in 'H264', 'H265') {
+                Write-Host "== receive $codec in software and deliver I420"
+                Check 'inbound video|packed video|verified red|decoder capability' @('--seconds', '3', '--recv-video', $codec, '--verify-red') | Out-Null
+            }
+            $env:VESKTOP_MEDIA_DECODER = 'd3d11va'
+            $env:VESKTOP_MEDIA_DECODER_DEVICE = '2147483647'
+            foreach ($codec in 'H264', 'H265') {
+                Write-Host "== receive $codec after D3D11VA device initialization fails"
+                $out = Check 'inbound video|packed video|verified red|decoder capability' @('--seconds', '3', '--recv-video', $codec, '--verify-red')
+                $log = (Select-String -Path $out -Pattern 'native logs in (.+)' | Select-Object -Last 1).Matches[0].Groups[1].Value
+                if (-not (Select-String -Path "$log\vesktop_media.log" -Pattern 'd3d11va: device 2147483647 unavailable' -Quiet)) {
+                    throw "Expected D3D11VA device initialization to fail for $codec"
+                }
+            }
+        } finally {
+            $env:VESKTOP_MEDIA_DECODER = $oldDecoder
+            $env:VESKTOP_MEDIA_DECODER_DEVICE = $oldDecoderDevice
+            $env:VESKTOP_MEDIA_TEST_PACKED_FORMAT = $oldPackedFormat
+            $env:VESKTOP_MEDIA_TEST_READBACK = $oldReadback
+        }
         Write-Host '== receive H264 video joined mid-stream (needs a PLI for the key frame)'
         Check 'summary|video sink' @('--seconds', '4', '--recv-video', 'H264', '--late-join') | Out-Null
     } else {
@@ -87,6 +115,8 @@ try {
     Check 'outbound video|video sink' @('--seconds', '3', '--video', 'VP8') | Out-Null
     Write-Host '== send camera video (H264, x264 through the FFmpeg DLLs, looped back)'
     Check 'outbound video|video sink' @('--seconds', '3', '--video', 'H264') | Out-Null
+    Write-Host '== send camera video (H265, looped back)'
+    Check 'outbound video|video sink' @('--seconds', '3', '--video', 'H265') | Out-Null
     Write-Host '== send camera video the way a real call does: layer reported active, encoder idle until viewers ask'
     Check 'late wants|viewers want|outbound video|video sink' @('--seconds', '4', '--video', 'VP8', '--wants-late') | Out-Null
     Write-Host '== same, with the layer created inactive by JS (as Discord does)'

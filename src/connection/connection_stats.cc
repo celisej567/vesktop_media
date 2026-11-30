@@ -7,6 +7,7 @@
 
 #include "common/util.h"
 #include "connection/connection.h"
+#include "video/video_sinks.h"
 
 namespace vv {
 
@@ -34,6 +35,7 @@ json Connection::VideoInboundStats(const std::string& userId, const webrtc::Vide
     double lossFraction = expected ? static_cast<double>(std::max(0, rtp.packets_lost)) / expected : 0.0;
     auto dec = dave_->DecryptorStats(userId, discord::dave::MediaType::Video);
     double framesDuration = v.total_inter_frame_delay;
+    auto sink = VideoSinks::Get().GetStats(std::to_string(v.ssrc));
     return {
         {"ssrc", v.ssrc},
         {"codecPayloadType", v.current_payload_type},
@@ -64,6 +66,12 @@ json Connection::VideoInboundStats(const std::string& userId, const webrtc::Vide
         {"decoderImplementationName", v.decoder_implementation_name.value_or("")},
         {"framesDecoded", v.frames_decoded},
         {"framesDropped", v.frames_dropped},
+        {"vesktopVideoSinkDrops", sink ? json{{"backpressure", sink->backpressure},
+                                              {"preparationFailed", sink->preparationFailed}} : json(nullptr)},
+        {"vesktopVideoSinkTiming", sink && sink->timedFrames ?
+            json{{"samples", sink->timedFrames}, {"totalMicroseconds", sink->preparationTotalUs},
+                 {"maxMicroseconds", sink->preparationMaxUs}, {"jsPayloadBytes", sink->jsPayloadBytes},
+                 {"intermediateRgbaBytes", sink->intermediateRgbaBytes}} : json(nullptr)},
         {"framesDecodeErrors", 0},
         {"frameCounts", {{"keyFrames", v.received_frame_counts.key_frames}, {"deltaFrames", v.received_frame_counts.delta_frames}}},
         {"networkFramesDropped", 0},

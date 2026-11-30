@@ -6,6 +6,7 @@
 
 #include <api/video_codecs/video_encoder.h>
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -34,7 +35,7 @@ EncoderTuning GetEncoderTuning();
 bool FfmpegCanEncode(EncodeCodec codec);
 // The FFmpeg encoder that would be used ("h264_nvenc", "libx264"…), "" if none
 std::string FfmpegEncoderName(EncodeCodec codec);
-std::unique_ptr<webrtc::VideoEncoder> CreateFfmpegEncoder(EncodeCodec codec);
+std::unique_ptr<webrtc::VideoEncoder> CreateFfmpegEncoder(EncodeCodec codec, std::function<void()> onExhausted);
 
 struct WorkingEncoder {
     std::string name;   // "hevc_vaapi"
@@ -42,5 +43,16 @@ struct WorkingEncoder {
 };
 // The encoders that open here, in order of preference (probes each once)
 std::vector<WorkingEncoder> FfmpegWorkingEncoders(EncodeCodec codec);
+
+struct ObservedEncoderMode {
+    std::string backend;
+    int width;
+    int height;
+    int configuredFps;
+
+    bool operator==(const ObservedEncoderMode&) const = default;
+};
+
+std::vector<ObservedEncoderMode> FfmpegObservedEncoderModes(EncodeCodec codec);
 
 } // namespace vv

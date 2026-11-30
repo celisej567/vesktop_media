@@ -86,6 +86,28 @@ needs no Discord servers, uses fake capture and sends traffic only to 127.0.0.1.
   pings the way Discord's servers do, `13 37 f0 0d`);
 * `rankRtcRegions`; it dumps `getFilteredStats` to `fake-sfu-stats.json`.
 
+For an incoming video stream, `vesktopVideoSinkDrops` reports the counters for its
+registered JS sink. `backpressure` counts frames skipped while the previous frame
+still holds the sink's credit. `preparationFailed` counts frames that could not be
+prepared or queued. The counters start at zero on sink registration. The field is
+`null` when there is no sink. WebRTC's `framesDropped` continues to report its
+own upstream counter.
+
+Start the process with `VESKTOP_MEDIA_SINK_TIMING=1` to populate
+`vesktopVideoSinkTiming` with the sample count, total and maximum microseconds
+from native credit reservation through construction of the JS frame object.
+The interval includes pixel conversion, time in the JS queue, and frame packing.
+It ends before the JS callback runs. Chromium presentation latency is outside
+this interval. Run `scripts/benchmark-decode.py` with this environment variable
+to collect the same counters alongside CPU time and RSS.
+
+Set `VESKTOP_MEDIA_ENCODER_TIMING=1` to log cumulative microseconds for
+`ToI420`, frame submission and packet retrieval when each FFmpeg encoder
+session closes. NVENC submission and retrieval measure time inside the
+FFmpeg calls. VA-API submission also includes its upload. The logs include
+submission attempts, receive calls and emitted packets so sessions that
+closed during fallback can be compared.
+
 Options: `--seconds`, `--vad <dB>`, `--video VP8|H264|H265`, `--recv-video`, `--late-join`, `--layers 2`,
 `--wants-late`, `--js-inactive`, `--switch-camera`, `--golive-camera`, `--screen <node>`, `--expect-source-end`, `--soundshare <pid>`,
 `--video-bitrate <bps>`, `--tuning <preset>,<aq>,<bufferMs>`, `--dave-reset`, `--real-audio`, `--trace`, `--clip-dir <dir>`. Environment of the module for tests:
@@ -126,3 +148,93 @@ request. No other test touches the audio setup.
 
 The PipeWire cases need `gst-launch-1.0` with `pipewiresink` and `pw-dump`; the video receive cases need the `ffmpeg`
 CLI. Missing tools skip their cases.
+
+### Observed hardware decode modes
+
+`getVideoPipelineCapabilities().decoderBackends` includes `observedModes`.
+Each entry records the decoder-reported FFmpeg `profileId`, frame `width` and
+`height`, and the CPU readback `pixelFormat` and `bitDepth`. A missing or
+unknown profile is returned as `null`. Observations are limited to 32 entries
+per codec and backend across all devices used in the process. They show modes
+that produced usable frames. Hardware limits and stability require separate
+verification.
+
+On Linux, each `drmDevices` entry reports whether its render node opened in
+`drmCapabilities.renderNodeOpened`. The same object holds the kernel's
+declared PRIME import/export and sync object/timeline flags. A `null` flag
+means the query could not be made. PRIME and sync object flags describe the
+render node's kernel interface. Importing a concrete format and modifier and
+exchanging a frame between devices require their own verification.
+
+`eglCaptureModes` lists up to 256 recent records from the running process's
+PipeWire capture path. A record includes the EGL render node when identified,
+the DRM fourcc, and the modifier as a fixed-width hexadecimal string to
+preserve all 64 bits in JavaScript. Records with `frameRead: false` describe
+EGL declarations and include the `externalOnly` flag. A separate record with
+`frameRead: true` means that the native capture path imported and read a
+frame with those attributes. EGL declarations do not verify Chromium import.
+
+`observedEncoderModes` records the backend, input format, dimensions and
+configured frame rate of each recent FFmpeg encoder mode that produced a
+nonempty packet. The configured rate is the encoder time base at opening.
+Measure output cadence independently. `encoderProbes` still reports the
+short initialization probes that run without an active send stream.
+
+With `VESKTOP_MEDIA_SINK_TIMING=1`, inbound `vesktopVideoSinkTiming` also
+reports `jsPayloadBytes` written to JS frame payloads and
+`intermediateRgbaBytes` written by the RGBA path before that copy. The
+counters refer to successfully prepared frames for the current sink.
+FFmpeg readback, intermediate planar conversions, and Chromium transfers
+are outside these counters.
+
+Use `VV_TEST_PIPEWIRE_FALLBACK=1 bash scripts/test.sh` on x86-64 glibc with
+PipeWire and GStreamer to inject one invalid DMA-BUF descriptor and check
+that the stream renegotiates shared memory and continues delivering frames.
+
+On Windows, `dxgiAdapters` records the adapter index and LUID. For each
+non-software adapter it also reports the result of D3D11 video device
+initialization and of querying the video interface. Each advertised decoder
+profile GUID includes the driver's NV12/P010 format responses. A successful
+declaration does not imply that a decoder session opened or returned a frame.
+Those outcomes are reported separately in `decoderBackends`.
+
+On Linux, set `VESKTOP_MEDIA_PIPEWIRE_TIMING=1` for a capture summary at
+teardown. The summary separates acquire and release fence calls (including
+failures), elapsed CPU-side time preparing and submitting EGL/GL commands, wall
+time inside synchronous readback, and bytes read into the padded I420
+planes. It also reports shared-memory conversion and delivery to the
+WebRTC source. Submission time includes context binding, import and I420
+allocation. Readback may wait for GPU execution. Frame repeats and encoder
+completion are outside the delivery measurement.
+
+For repeated Linux hardware-decoder teardown checks, run
+`tools/repeated-receive.js <absolute-addon-path> <cuda|vaapi> [cycles]` with
+Electron and `ELECTRON_RUN_AS_NODE=1` from a scratch directory. Each cycle
+receives two H.264/NV12 streams and exits its Node Worker. The runner checks
+descriptor counts after warmup and reports RSS and GPU descriptors.
+
+A capture that falls back from DMA-BUF gives the shared-memory path three
+seconds to deliver its first usable frame. If no frame arrives, Vesktop
+reports the desktop source ended. This timeout applies only to fallback,
+so a healthy source can remain unchanged and use normal frame repeats.
+
+`VESKTOP_MEDIA_SCALE_TIMING=1` reports the number of source frames cropped
+and scaled, the number of scaled buffers reused for repeated desktop frames,
+and the logical I420 output bytes generated by scaling. The encoder timing
+summary's `acceptedI420Bytes` counts the logical I420 bytes accepted by
+FFmpeg. It excludes stride padding and rejected sends. Because hardware
+backends can perform internal copies and alignment, this is an input size
+measurement and does not report actual GPU bus traffic.
+
+The encoder timing summary includes `sendAgain`, pending frame metadata
+counts, and the number and latency of packets matched to submissions by PTS.
+The pending counts measure Vesktop's metadata queue. The driver may hold
+additional buffers. Matched latency runs from the start of the FFmpeg send
+call through receipt of the packet, excluding WebRTC transport.
+
+
+## Linux screen share capture modes
+
+Compare the capture and encoder lines in `vesktop_media.log`. `CUDA NV12 capture active` confirms that EGL/CUDA interop opened. `CUDA NV12 pipeline` confirms that NVENC opened with GPU input. `hybrid pipeline` indicates hardware encoding from CPU-backed input.
+
+With `VESKTOP_MEDIA_ENCODER_TIMING=1`, the `NVENC input` summary reports accepted CUDA frames and I420 bytes when an encoder context closes. `CUDA capture totals` separates readbacks by consumer, including the local sink. A sink readback can occur while NVENC continues to accept CUDA frames. The [video send guide](05-video-send.md#switching-capture-input-during-a-stream) describes fallback and retry.

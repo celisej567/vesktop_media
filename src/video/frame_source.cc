@@ -6,13 +6,19 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
+#include <string_view>
 
 #include "common/log.h"
 #include "video/video_sinks.h"
 
 namespace vv {
 
-FrameSource::FrameSource(bool screencast, std::string name) : screencast_(screencast), name_(std::move(name))
+FrameSource::FrameSource(bool screencast, std::string name)
+    : screencast_(screencast), name_(std::move(name)), scaleTiming_([] {
+          const char* value = std::getenv("VESKTOP_MEDIA_SCALE_TIMING");
+          return value && std::string_view(value) == "1";
+      }())
 {
     if (screencast_) repeater_ = std::thread([this] { RepeatLoop(); });
 }
@@ -25,6 +31,10 @@ FrameSource::~FrameSource()
     }
     repeatCv_.notify_all();
     if (repeater_.joinable()) repeater_.join();
+    if (scaleTiming_ && (scaleCalls_ || scaleCacheHits_))
+        VV_LOGI("video", "source scaling %s: scaled=%llu reused=%llu outputBytes=%llu scaleUs=%lld",
+                name_.c_str(), static_cast<unsigned long long>(scaleCalls_), static_cast<unsigned long long>(scaleCacheHits_),
+                static_cast<unsigned long long>(scaleBytes_), static_cast<long long>(scaleUs_));
 }
 
 void FrameSource::RepeatLoop()
@@ -82,8 +92,8 @@ void FrameSource::PushFrame(const webrtc::VideoFrame& frame)
         preview = previewStreamId_;
         streamPreview = streamPreviewId_;
     }
-    if (!preview.empty()) VideoSinks::Get().Deliver(preview, frame);
-    if (!streamPreview.empty() && streamPreview != preview) VideoSinks::Get().Deliver(streamPreview, frame);
+    if (!preview.empty()) VideoSinks::Get().Deliver(preview, frame, true);
+    if (!streamPreview.empty() && streamPreview != preview) VideoSinks::Get().Deliver(streamPreview, frame, true);
 
     if (screencast_) {
         std::lock_guard lock(repeatMutex_);
@@ -105,14 +115,46 @@ void FrameSource::Deliver(const webrtc::VideoFrame& frame)
     if (!AdaptFrame(frame.width(), frame.height(), timeUs, &outWidth, &outHeight, &cropWidth, &cropHeight, &cropX, &cropY))
         return; // dropped to meet the requested frame rate
 
-    if (outWidth == frame.width() && outHeight == frame.height() && cropX == 0 && cropY == 0) {
+    if (outWidth == frame.width() && outHeight == frame.height() && cropWidth == frame.width() &&
+        cropHeight == frame.height() && cropX == 0 && cropY == 0) {
+        lastScaleInput_ = nullptr;
+        lastScaled_ = nullptr;
         auto copy = frame;
         copy.set_timestamp_us(timeUs);
         OnFrame(copy);
         return;
     }
-    auto scaled = webrtc::I420Buffer::Create(outWidth, outHeight);
-    scaled->CropAndScaleFrom(*frame.video_frame_buffer()->ToI420(), cropX, cropY, cropWidth, cropHeight);
+    const auto input = frame.video_frame_buffer();
+    const std::array geometry{outWidth, outHeight, cropX, cropY, cropWidth, cropHeight};
+    webrtc::scoped_refptr<webrtc::VideoFrameBuffer> scaled;
+    if (screencast_ && lastScaleInput_ == input && lastScaleGeometry_ == geometry) {
+        scaled = lastScaled_;
+        if (scaleTiming_) ++scaleCacheHits_;
+    } else {
+        const auto start = scaleTiming_ ? webrtc::TimeMicros() : 0;
+        if (input->type() == webrtc::VideoFrameBuffer::Type::kNative) {
+            scaled = input->CropAndScale(cropX, cropY, cropWidth, cropHeight, outWidth, outHeight);
+            if (!scaled) return;
+        } else {
+            auto i420 = input->ToI420();
+            if (!i420) return;
+            auto result = webrtc::I420Buffer::Create(outWidth, outHeight);
+            result->CropAndScaleFrom(*i420, cropX, cropY, cropWidth, cropHeight);
+            scaled = result;
+        }
+        if (screencast_) {
+            lastScaleInput_ = input;
+            lastScaleGeometry_ = geometry;
+            lastScaled_ = scaled;
+        }
+        if (scaleTiming_) {
+            ++scaleCalls_;
+            scaleUs_ += webrtc::TimeMicros() - start;
+            if (scaled->type() != webrtc::VideoFrameBuffer::Type::kNative)
+                scaleBytes_ += static_cast<uint64_t>(outWidth) * outHeight +
+                               2ULL * ((outWidth + 1) / 2) * ((outHeight + 1) / 2);
+        }
+    }
     OnFrame(webrtc::VideoFrame::Builder()
                 .set_video_frame_buffer(scaled)
                 .set_rotation(frame.rotation())

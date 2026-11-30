@@ -10,6 +10,7 @@
 #include <api/video/adapted_video_track_source.h>
 #include <api/video/video_frame.h>
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
@@ -31,6 +32,8 @@ public:
     void SetStreamPreviewId(const std::string& id);
     // Caps the frame size and rate (encodingVideoWidth / Height / FrameRate), 0 = unlimited
     void SetOutputFormat(int width, int height, int fps);
+    void SetCudaConsumer(bool enabled) { cudaConsumer_.store(enabled, std::memory_order_relaxed); }
+    bool HasCudaConsumer() const { return cudaConsumer_.load(std::memory_order_relaxed); }
     uint64_t FramesPushed() const { return frames_; }
     int LastWidth() const { return lastWidth_; }
     int LastHeight() const { return lastHeight_; }
@@ -53,9 +56,17 @@ private:
     std::mutex previewMutex_;
     std::string previewStreamId_, streamPreviewId_;
     std::atomic<uint64_t> frames_{0};
+    std::atomic<bool> cudaConsumer_{false};
     std::atomic<int> lastWidth_{0}, lastHeight_{0};
 
     std::mutex deliverMutex_;      // the capture and the repeat thread deliver one after the other
+    // Repeated frames reuse the scale for the same source buffer and crop.
+    webrtc::scoped_refptr<webrtc::VideoFrameBuffer> lastScaleInput_;
+    webrtc::scoped_refptr<webrtc::VideoFrameBuffer> lastScaled_;
+    std::array<int, 6> lastScaleGeometry_{};
+    const bool scaleTiming_;
+    uint64_t scaleCalls_ = 0, scaleCacheHits_ = 0, scaleBytes_ = 0;
+    int64_t scaleUs_ = 0;
     int64_t lastDeliveredUs_ = 0;  // deliverMutex_: timestamps handed to the encoder strictly increase
 
     std::atomic<int> fps_{30}; // the output frame rate: the repeat interval of a screen source

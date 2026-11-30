@@ -17,6 +17,10 @@
 #include "common/log.h"
 #include "common/platform.h"
 
+#ifndef _WIN32
+#include "video/cuda_nv12.h"
+#endif
+
 namespace vv {
 
 namespace {
@@ -497,10 +501,21 @@ bool Camera::Start(const std::string& guid, Capture& c)
         }
         c.fakeRunning = std::make_shared<std::atomic<bool>>(true);
         c.fakeThread = std::thread([source, running = c.fakeRunning, width, height, fps, file] {
+#ifndef _WIN32
+            const bool testCuda = !file && std::getenv("VESKTOP_MEDIA_TEST_CUDA_CAMERA");
+            CudaCapture cuda;
+#endif
             int n = 0;
             auto next = std::chrono::steady_clock::now();
             while (*running) {
-                webrtc::scoped_refptr<webrtc::I420Buffer> buf = file ? file->Next() : FakeFrame(width, height, n++);
+                webrtc::scoped_refptr<webrtc::VideoFrameBuffer> buf;
+#ifndef _WIN32
+                if (testCuda && CudaCaptureEnabled()) {
+                    buf = cuda.TestFrame(width, height, 60 + n++ % 120);
+                    if (!buf) VV_LOGE("camera", "failed to produce synthetic CUDA frame");
+                } else
+#endif
+                    buf = file ? file->Next() : FakeFrame(width, height, n++);
                 if (!buf) break;
                 source->PushFrame(webrtc::VideoFrame::Builder()
                                       .set_video_frame_buffer(buf)

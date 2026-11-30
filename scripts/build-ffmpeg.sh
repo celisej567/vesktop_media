@@ -11,7 +11,7 @@
 # x264 / x265 are GPL: this FFmpeg is GPL (as Vesktop).
 #
 # Sources and build go to third_party/ffmpeg; the libraries to third_party/ffmpeg/prefix/lib.
-# Needs: cc, c++, make, cmake, nasm, curl, git, pkg-config, ninja, and meson (or python3 to install it locally).
+# Needs: cc, c++, make, cmake, nasm, curl, git, pkg-config, patch, ninja, and meson (or python3 to install it locally).
 set -e
 cd "$(dirname "$0")/.."
 ROOT=$PWD
@@ -28,9 +28,13 @@ LIBVA_VERSION=2.22.0
 # where libva looks for the system's VA drivers (LIBVA_DRIVERS_PATH overrides it): Arch, Debian / Ubuntu, Fedora / openSUSE
 LIBVA_DRIVER_DIRS=/usr/lib/dri:/usr/lib/x86_64-linux-gnu/dri:/usr/lib64/dri:/usr/lib/dri-nonfree:/usr/lib/x86_64-linux-gnu/dri-nonfree:/usr/lib64/dri-nonfree
 # bumped when the library's contents change: an older build is redone
-BUILD_STAMP=5-system-libva
+BUILD_STAMP=10-x264-rate
 
-if [ -f "$PREFIX/lib/libvesktop_ffmpeg.so" ] && [ "$(cat "$PREFIX/build-stamp" 2>/dev/null)" = "$BUILD_STAMP" ]; then
+if [ -f "$PREFIX/lib/libvesktop_ffmpeg.so" ] && [ "$(cat "$PREFIX/build-stamp" 2>/dev/null)" = "$BUILD_STAMP" ] &&
+   [ ! "$ROOT/scripts/vesktop_hw_decode.c" -nt "$PREFIX/lib/libvesktop_ffmpeg.so" ] &&
+   [ ! "$ROOT/scripts/cuda_nv12_scale_ptx.h" -nt "$PREFIX/lib/libvesktop_ffmpeg.so" ] &&
+   [ ! "$ROOT/scripts/vesktop_hw.c" -nt "$PREFIX/lib/libvesktop_ffmpeg.so" ] &&
+   [ ! "$ROOT/scripts/vesktop_va.c" -nt "$PREFIX/lib/libvesktop_ffmpeg.so" ]; then
     echo "== FFmpeg already built: $PREFIX/lib"
     exit 0
 fi
@@ -119,6 +123,12 @@ fi
 if [ -f "$TP/build/ffmpeg/ffbuild/config.mak" ] && ! grep -q "$PREFIX/include" "$TP/build/ffmpeg/ffbuild/config.mak"; then
     rm -rf "$TP/build/ffmpeg"
 fi
+# Apply the x264 rate update as one transaction, including on incremental builds.
+X264_RATE_PATCH="$ROOT/scripts/patches/ffmpeg-x264-rate.patch"
+FFMPEG_SRC="$TP/src/ffmpeg-$FFMPEG_VERSION"
+if ! patch --dry-run -fRs -p1 -d "$FFMPEG_SRC" < "$X264_RATE_PATCH"; then
+    patch -fs -p1 -d "$FFMPEG_SRC" < "$X264_RATE_PATCH"
+fi
 mkdir -p "$TP/build/ffmpeg" "$TP/build/bin"
 # a compiler wrapper by name, so the configure line kept in the library names no path; it maps the source
 # directory out of __FILE__ (FFmpeg's assertions)
@@ -135,7 +145,7 @@ chmod +x "$TP/build/bin/vm-cc"
     --enable-decoder=h264,hevc --enable-parser=h264,hevc \
     --enable-libx264 --enable-libx265 --enable-encoder=libx264,libx265 \
     --enable-ffnvcodec --enable-nvenc --enable-encoder=h264_nvenc,hevc_nvenc \
-    --enable-vaapi --enable-encoder=h264_vaapi,hevc_vaapi \
+    --enable-vaapi --enable-nvdec --enable-hwaccel=h264_vaapi,hevc_vaapi,h264_nvdec,hevc_nvdec --enable-encoder=h264_vaapi,hevc_vaapi \
     --pkg-config-flags=--static > /dev/null && export PATH="$TP/build/bin:$PATH" &&
     make -j"$JOBS" > /dev/null && make install DESTDIR="$TP" > /dev/null)
 
@@ -146,9 +156,10 @@ MAP
 # the VA-API frame plumbing (scripts/vesktop_hw.c) and the forwarding to the system's libva (scripts/vesktop_va.c),
 # against this FFmpeg's and libva's headers
 ${CC:-cc} -c -O2 -fPIC -I"$PREFIX/include" -o "$TP/build/vesktop_hw.o" "$ROOT/scripts/vesktop_hw.c"
+${CC:-cc} -c -O2 -fPIC -I"$PREFIX/include" -o "$TP/build/vesktop_hw_decode.o" "$ROOT/scripts/vesktop_hw_decode.c"
 ${CC:-cc} -c -O2 -fPIC -I"$PREFIX/include" -o "$TP/build/vesktop_va.o" "$ROOT/scripts/vesktop_va.c"
 # every libva function FFmpeg (and vesktop_hw.c) calls must be forwarded
-MISSING=$(nm -u "$PREFIX/lib/libavcodec_vm.a" "$PREFIX/lib/libavutil_vm.a" "$TP/build/vesktop_hw.o" 2>/dev/null | awk '{print $2}' |
+MISSING=$(nm -u "$PREFIX/lib/libavcodec_vm.a" "$PREFIX/lib/libavutil_vm.a" "$TP/build/vesktop_hw.o" "$TP/build/vesktop_hw_decode.o" 2>/dev/null | awk '{print $2}' |
     grep -E '^va[A-Z]' | sort -u | while read -r f; do nm --defined-only "$TP/build/vesktop_va.o" | grep -q " $f\$" || echo "$f"; done)
 if [ -n "$MISSING" ]; then
     echo "scripts/vesktop_va.c does not forward: $MISSING"
@@ -157,7 +168,7 @@ fi
 ${CC:-cc} -shared -o "$PREFIX/lib/libvesktop_ffmpeg.so" -Wl,-soname,libvesktop_ffmpeg.so \
     -Wl,--whole-archive "$PREFIX/lib/libavcodec_vm.a" "$PREFIX/lib/libavutil_vm.a" -Wl,--no-whole-archive \
     "$TP/build/vesktop_hw.o" "$TP/build/vesktop_va.o" "$PREFIX/lib/libx264.a" "$PREFIX/lib/libx265.a" \
-    -Wl,-Bsymbolic -Wl,--version-script="$TP/build/exports.map" -Wl,-z,noexecstack -s \
+    "$TP/build/vesktop_hw_decode.o" -Wl,-Bsymbolic -Wl,--version-script="$TP/build/exports.map" -Wl,-z,noexecstack -s \
     -lstdc++ -lm -lpthread -ldl
 echo "$BUILD_STAMP" > "$PREFIX/build-stamp"
 ls -la "$PREFIX/lib/libvesktop_ffmpeg.so"

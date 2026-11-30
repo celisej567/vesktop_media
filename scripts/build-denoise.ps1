@@ -31,7 +31,7 @@ New-Item -ItemType Directory -Force "$TP\src", "$TP\build", $Prefix | Out-Null
 function Fetch([string]$dir, [string]$url, [string]$tag) {
     if (Test-Path "$TP\src\$dir\.git") { return }
     # without line-ending conversion: the patch (and the sources' own scripts) have LF line endings
-    Run git -c core.autocrlf=false clone -q --depth 1 --branch $tag $url "$TP\src\$dir"
+    Run git clone -c core.autocrlf=false -q --depth 1 --branch $tag $url "$TP\src\$dir"
 }
 
 if (-not (Test-Path $RnDll)) {

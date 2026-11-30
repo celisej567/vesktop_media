@@ -13,6 +13,7 @@ LIBCXX_COMMIT=97b436da4c33663581d394f4ee0a5977fc38c2f4
 LIBCXXABI_COMMIT=136b7ca4a0a837995584e728758a07a502dd4a08
 BUILDTOOLS_COMMIT=61df5d8b18e317ea9fbf5e55d86e865388200fca
 LIBDAVE_REPO=https://github.com/discord/libdave
+LIBDAVE_COMMIT=8de72b1f8a2ac3c5a5270755bb8091a62e3c6169
 MLSPP_COMMIT=1cc50a124a3bc4e143a787ec934280dc70c1034d
 
 # own install, outside the Vesktop workspace (packages/vesktop_media is excluded from it)
@@ -46,7 +47,11 @@ fetch() { # dir url commit
 fetch libcxx https://chromium.googlesource.com/external/github.com/llvm/llvm-project/libcxx.git $LIBCXX_COMMIT
 fetch libcxxabi https://chromium.googlesource.com/external/github.com/llvm/llvm-project/libcxxabi.git $LIBCXXABI_COMMIT
 fetch mlspp https://github.com/cisco/mlspp $MLSPP_COMMIT
-[ -d "$TP/libdave/.git" ] || git clone -q --depth 1 $LIBDAVE_REPO "$TP/libdave"
+LIBDAVE_DIR=libdave
+if [ -d "$TP/libdave/.git" ] && [ "$(git -C "$TP/libdave" rev-parse HEAD)" != "$LIBDAVE_COMMIT" ]; then
+    LIBDAVE_DIR=libdave-$LIBDAVE_COMMIT
+fi
+fetch "$LIBDAVE_DIR" "$LIBDAVE_REPO" "$LIBDAVE_COMMIT"
 
 if [ ! -f "$TP/libcxx-config/include/__config_site" ]; then
     mkdir -p "$TP/libcxx-config/include"
@@ -57,17 +62,20 @@ if [ ! -f "$TP/libcxx-config/include/__config_site" ]; then
 fi
 
 DEPS=$BUILD/deps
-if [ ! -f "$DEPS/lib/libdave.a" ]; then
+if [ ! -f "$DEPS/lib/libdave.a" ] || [ "$(cat "$DEPS/.libdave-revision" 2>/dev/null)" != "$LIBDAVE_COMMIT" ]; then
     echo "== building mlspp + libdave"
     export CXXFLAGS="-include ctime"
     fresh "$BUILD/mlspp" "$TP/mlspp"
-    fresh "$BUILD/libdave" "$TP/libdave/cpp"
+    fresh "$BUILD/libdave" "$TP/$LIBDAVE_DIR/cpp"
     cmake -S "$TP/mlspp" -B "$BUILD/mlspp" -G Ninja -DCMAKE_TOOLCHAIN_FILE=$TC -DCMAKE_BUILD_TYPE=Release \
         -DDISABLE_GREASE=ON -DMLS_CXX_NAMESPACE=mlspp -DREQUIRE_BORINGSSL=ON -DCMAKE_INSTALL_PREFIX=$DEPS > /dev/null
-    cmake --build "$BUILD/mlspp" && cmake --install "$BUILD/mlspp" > /dev/null
-    cmake -S "$TP/libdave/cpp" -B "$BUILD/libdave" -G Ninja -DCMAKE_TOOLCHAIN_FILE=$TC -DCMAKE_BUILD_TYPE=Release \
+    cmake --build "$BUILD/mlspp"
+    cmake --install "$BUILD/mlspp" > /dev/null
+    cmake -S "$TP/$LIBDAVE_DIR/cpp" -B "$BUILD/libdave" -G Ninja -DCMAKE_TOOLCHAIN_FILE=$TC -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_PREFIX_PATH=$DEPS -DPERSISTENT_KEYS=ON -DREQUIRE_BORINGSSL=ON -DCMAKE_INSTALL_PREFIX=$DEPS > /dev/null
-    cmake --build "$BUILD/libdave" && cmake --install "$BUILD/libdave" > /dev/null
+    cmake --build "$BUILD/libdave"
+    cmake --install "$BUILD/libdave" > /dev/null
+    printf '%s\n' "$LIBDAVE_COMMIT" > "$DEPS/.libdave-revision"
     unset CXXFLAGS
 fi
 

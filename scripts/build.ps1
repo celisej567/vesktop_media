@@ -13,6 +13,7 @@ $WebrtcBuild = 'm156.8078.5.1'
 $LibcxxCommit = '97b436da4c33663581d394f4ee0a5977fc38c2f4'
 $BuildtoolsCommit = '61df5d8b18e317ea9fbf5e55d86e865388200fca'
 $LibdaveRepo = 'https://github.com/discord/libdave'
+$LibdaveCommit = '8de72b1f8a2ac3c5a5270755bb8091a62e3c6169'
 $MlsppCommit = '1cc50a124a3bc4e143a787ec934280dc70c1034d'
 $NlohmannVersion = 'v3.12.0'
 
@@ -61,7 +62,11 @@ function Fetch([string]$dir, [string]$url, [string]$commit) {
 # libc++ only: on Windows libc++ sits on the MSVC runtime, without libc++abi
 Fetch libcxx https://chromium.googlesource.com/external/github.com/llvm/llvm-project/libcxx.git $LibcxxCommit
 Fetch mlspp https://github.com/cisco/mlspp $MlsppCommit
-if (-not (Test-Path "$TP\libdave\.git")) { Run git clone -q --depth 1 $LibdaveRepo "$TP\libdave" }
+$LibdaveDir = 'libdave'
+if ((Test-Path "$TP\libdave\.git") -and ((Run git -C "$TP\libdave" rev-parse HEAD) -ne $LibdaveCommit)) {
+    $LibdaveDir = "libdave-$LibdaveCommit"
+}
+Fetch $LibdaveDir $LibdaveRepo $LibdaveCommit
 
 if (-not (Test-Path "$TP\libcxx-config\include\__config_site")) {
     New-Item -ItemType Directory -Force "$TP\libcxx-config\include" | Out-Null
@@ -92,20 +97,21 @@ if (-not (Test-Path "$Deps\include\nlohmann\json.hpp")) {
     Run cmake -S "$TP\nlohmann" -B "$Build\nlohmann" -G Ninja -DJSON_BuildTests=OFF -DJSON_Install=ON "-DCMAKE_INSTALL_PREFIX=$Deps"
     Run cmake --install "$Build\nlohmann"
 }
-if (-not (Test-Path "$Deps\lib\libdave.lib")) {
+if ((-not (Test-Path "$Deps\lib\libdave.lib")) -or ((Get-Content "$Deps\.libdave-revision" -ErrorAction SilentlyContinue) -ne $LibdaveCommit)) {
     Write-Host '== building mlspp + libdave'
     $env:CXXFLAGS = '/FIctime'
     $thirdParty = Join-Path $Root 'cmake\third_party_win.cmake'
     Fresh "$Build\mlspp" "$TP\mlspp"
-    Fresh "$Build\libdave" "$TP\libdave\cpp"
+    Fresh "$Build\libdave" "$TP\$LibdaveDir\cpp"
     Run cmake -S "$TP\mlspp" -B "$Build\mlspp" -G Ninja "-DCMAKE_TOOLCHAIN_FILE=$TC" -DCMAKE_BUILD_TYPE=Release `
         "-DCMAKE_PREFIX_PATH=$Deps" "-DCMAKE_PROJECT_INCLUDE=$thirdParty" -DDISABLE_GREASE=ON -DMLS_CXX_NAMESPACE=mlspp -DREQUIRE_BORINGSSL=ON "-DCMAKE_INSTALL_PREFIX=$Deps"
     Run cmake --build "$Build\mlspp"
     Run cmake --install "$Build\mlspp"
-    Run cmake -S "$TP\libdave\cpp" -B "$Build\libdave" -G Ninja "-DCMAKE_TOOLCHAIN_FILE=$TC" -DCMAKE_BUILD_TYPE=Release `
+    Run cmake -S "$TP\$LibdaveDir\cpp" -B "$Build\libdave" -G Ninja "-DCMAKE_TOOLCHAIN_FILE=$TC" -DCMAKE_BUILD_TYPE=Release `
         "-DCMAKE_PREFIX_PATH=$Deps" "-DCMAKE_PROJECT_INCLUDE=$thirdParty" -DPERSISTENT_KEYS=ON -DREQUIRE_BORINGSSL=ON "-DCMAKE_INSTALL_PREFIX=$Deps"
     Run cmake --build "$Build\libdave"
     Run cmake --install "$Build\libdave"
+    Set-Content "$Deps\.libdave-revision" $LibdaveCommit
     Remove-Item env:CXXFLAGS
 }
 

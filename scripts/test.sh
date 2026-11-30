@@ -65,6 +65,98 @@ if command -v ffmpeg > /dev/null; then
         echo "== receive $codec video"
         check "inbound video|video sink" --seconds 3 --recv-video $codec
     done
+    echo "== receive H264 into the environment's RGBA image allocator"
+    VESKTOP_MEDIA_DECODER=software check "inbound video|video sink|verified red" --seconds 3 --recv-video H264 --verify-red
+    echo "== receive H264 video as packed I420"
+    VESKTOP_MEDIA_TEST_I420=1 check "inbound video|video sink" --seconds 3 --recv-video H264
+    if ffmpeg -hide_banner -h encoder=libx264 2>&1 | grep -q 'yuv420p10le'; then
+        echo "== receive H264 High 10 downconverted to packed I420"
+        VESKTOP_MEDIA_DECODER=hardware VESKTOP_MEDIA_TEST_HIGH10=1 VESKTOP_MEDIA_TEST_I420=1 \
+            check "inbound video|video sink" --seconds 3 --recv-video H264
+    fi
+    echo "== receive H264 with planar format negotiation"
+    VESKTOP_MEDIA_DECODER=software VESKTOP_MEDIA_TEST_PACKED_FORMAT=I420 \
+        check "inbound video|video sink|packed video|verified red" --seconds 3 --recv-video H264 --verify-red
+    for codec in H264 H265; do
+        echo "== receive $codec after VA-API device initialization fails"
+        VESKTOP_MEDIA_DECODER=vaapi VESKTOP_MEDIA_DECODER_DEVICE="$WORK/missing-render-node" \
+            VESKTOP_MEDIA_TEST_PACKED_FORMAT=I420 VESKTOP_MEDIA_TEST_READBACK=none \
+            check "inbound video|packed video|verified red|decoder capability" --seconds 3 --recv-video "$codec" --verify-red
+    done
+    echo "== auto keeps decoding in software when its selected hardware device fails"
+    VESKTOP_MEDIA_DECODER=auto VESKTOP_MEDIA_DECODER_DEVICE="$WORK/missing-render-node" \
+        VESKTOP_MEDIA_TEST_PACKED_FORMAT=I420 VESKTOP_MEDIA_TEST_READBACK=none \
+        check "inbound video|second video sink|verified red" --seconds 4 --recv-video H264 \
+        --multi-receive --second-size 1920x1080 --verify-red
+    grep -q 'second video sink:.*"decoder":"FFmpeg"' "$WORK/out"
+    native=$(sed -n 's/.*native logs in //p' "$WORK/out" | tail -n 1)
+    test "$(grep -Fc "decoder h264/vaapi: device $WORK/missing-render-node unavailable" "$native/vesktop_media.log")" = 1
+    if [ "${VV_TEST_NV12:-0}" = 1 ]; then
+        for codec in H264 H265; do
+            case "$codec" in
+                H264) profile=578 ;; # FFmpeg constrained baseline
+                H265) profile=1 ;;   # HEVC Main
+            esac
+            echo "== receive $codec in hardware and deliver NV12 directly"
+            VESKTOP_MEDIA_DECODER="${VESKTOP_MEDIA_DECODER:-hardware}" VESKTOP_MEDIA_TEST_PACKED_FORMAT=NV12 \
+                VESKTOP_MEDIA_TEST_READBACK=nv12 VESKTOP_MEDIA_TEST_PROFILE="$profile" \
+                check "inbound video|video sink|packed video|verified red|decoder capability" --seconds 3 --recv-video "$codec" --verify-red
+            echo "== receive $codec in hardware and convert NV12 for the I420-only sink"
+            VESKTOP_MEDIA_DECODER="${VESKTOP_MEDIA_DECODER:-hardware}" VESKTOP_MEDIA_TEST_I420=1 \
+                VESKTOP_MEDIA_TEST_READBACK=nv12 VESKTOP_MEDIA_TEST_PROFILE="$profile" \
+                check "inbound video|video sink|verified red|decoder capability" --seconds 3 --recv-video "$codec" --verify-red
+        done
+        echo "== apply an independent decoder preference to one incoming stream"
+        VESKTOP_MEDIA_DECODER=software VESKTOP_MEDIA_TEST_PACKED_FORMAT=I420 \
+            VESKTOP_MEDIA_TEST_PACKED_FORMAT_SECOND=I420,NV12 \
+            VESKTOP_MEDIA_TEST_DECODER_PREFERENCES='{"7100":{"backend":"hardware"}}' \
+            VESKTOP_MEDIA_TEST_SWITCH_DECODER_PREFERENCES='{}' \
+            check "second video sink|decoder preference switch" --seconds 5 --recv-video H264 --multi-receive --verify-red
+        grep -q 'second video sink:.*"decoder":"FFmpeg"' "$WORK/out"
+        native=$(sed -n 's/.*native logs in //p' "$WORK/out" | tail -n 1)
+        grep -q 'decoder h264/.*: first GPU frame downloaded' "$native/vesktop_media.log"
+        test "$(grep -c 'video receive stream for 222 ssrc 7000' "$native/vesktop_media.log")" = 1
+        test "$(grep -c 'video receive stream for 333 ssrc 7100 destroyed' "$native/vesktop_media.log")" = 1
+        echo "== concurrent hardware decoders share their GPU device context"
+        VESKTOP_MEDIA_DECODER=hardware VESKTOP_MEDIA_TEST_PACKED_FORMAT=NV12 \
+            check "inbound video|second video sink" --seconds 4 --recv-video H264 --multi-receive --verify-red
+        native=$(sed -n 's/.*native logs in //p' "$WORK/out" | tail -n 1)
+        test "$(grep -c 'decoder device pool: created' "$native/vesktop_media.log")" = 1
+        test "$(grep -c 'decoder device pool: reused' "$native/vesktop_media.log")" = 1
+        echo "== observe both modes after H264 hardware resolution change"
+        VESKTOP_MEDIA_DECODER="${VESKTOP_MEDIA_DECODER:-hardware}" VESKTOP_MEDIA_TEST_PACKED_FORMAT=NV12 \
+            VESKTOP_MEDIA_TEST_READBACK=nv12 VESKTOP_MEDIA_TEST_PROFILE=578 \
+            check "inbound video|packed layouts|decoder capability" --seconds 5 --recv-video H264 --resize-receive
+        echo "== observe HEVC Main 10 and 10-bit hardware readback"
+        VESKTOP_MEDIA_DECODER="${VESKTOP_MEDIA_DECODER:-hardware}" VESKTOP_MEDIA_TEST_HIGH10=1 \
+            VESKTOP_MEDIA_TEST_PACKED_FORMAT=I420 VESKTOP_MEDIA_TEST_READBACK=p010le VESKTOP_MEDIA_TEST_PROFILE=2 \
+            check "inbound video|packed video|verified red|decoder capability" --seconds 3 --recv-video H265 --verify-red
+        echo "== auto keeps a 720p/15 fps stream on software"
+        VESKTOP_MEDIA_DECODER=auto VESKTOP_MEDIA_TEST_I420=1 \
+            check "inbound video|video sink" --seconds 3 --recv-video H264 --multi-receive --second-size 1280x720
+        grep -q 'second video sink:.*"decoder":"FFmpeg"' "$WORK/out"
+        echo "== auto keeps a 720p/30 fps stream on software"
+        VESKTOP_MEDIA_DECODER=auto VESKTOP_MEDIA_TEST_I420=1 \
+            check "inbound video|video sink" --seconds 4 --recv-video H264 --multi-receive --second-size 1280x720 --receive-fps 30
+        grep -q 'second video sink:.*"decoder":"FFmpeg"' "$WORK/out"
+        echo "== auto ignores one short keyframe interval on a 720p/30 fps stream"
+        VESKTOP_MEDIA_DECODER=auto VESKTOP_MEDIA_TEST_I420=1 VESKTOP_MEDIA_TEST_JITTER_KEYFRAME=1 \
+            check "second video sink|shortened keyframe RTP interval" --seconds 4 --recv-video H264 --multi-receive --second-size 1280x720 --receive-fps 30
+        grep -q 'shortened keyframe RTP interval: 1500' "$WORK/out"
+        grep -q 'second video sink:.*"decoder":"FFmpeg"' "$WORK/out"
+        echo "== auto can switch a 720p/60 fps stream to hardware"
+        VESKTOP_MEDIA_DECODER=auto VESKTOP_MEDIA_TEST_I420=1 \
+            check "inbound video|video sink" --seconds 4 --recv-video H264 --multi-receive --second-size 1280x720 --receive-fps 60
+        grep -Eq 'second video sink:.*"decoder":"FFmpeg (cuda|vaapi)"' "$WORK/out"
+    fi
+    echo "== receive two independent H264 streams"
+    VESKTOP_MEDIA_TEST_I420=1 check "inbound video|video sink" --seconds 4 --recv-video H264 --multi-receive
+    echo "== track receiver backpressure independently for two H264 streams"
+    VESKTOP_MEDIA_DECODER=software VESKTOP_MEDIA_TEST_I420=1 VESKTOP_MEDIA_SINK_TIMING=1 \
+        check "video sink|sink drops|sink timing" --seconds 4 --recv-video H264 --multi-receive --hold-sink-credit
+    echo "== change H264 resolution without changing the RTP stream"
+    VESKTOP_MEDIA_DECODER=software VESKTOP_MEDIA_TEST_PACKED_FORMAT=I420 \
+        check "inbound video|video sink|packed layouts" --seconds 5 --recv-video H264 --resize-receive
     echo "== receive H264 video joined mid-stream (needs a PLI for the key frame)"
     check "summary|video sink" --seconds 4 --recv-video H264 --late-join
 else
@@ -120,6 +212,31 @@ if command -v gst-launch-1.0 > /dev/null && command -v pw-dump > /dev/null && gs
     NODE=$(pw-dump | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const n=JSON.parse(s).find(o=>o.info?.props?.["node.name"]==="vesktop-voice-test");console.log(n?.id??"")})')
     status=0
     [ -n "$NODE" ] && check "outbound video|video sink" --seconds 3 --video VP8 --screen "$NODE" || status=1
+    if [ "$status" -eq 0 ] && [ "${VV_TEST_PIPEWIRE_FALLBACK:-0}" = 1 ]; then
+        echo "== recover PipeWire capture after a bad DMA-BUF descriptor (x86-64 glibc)"
+        ${CC:-cc} -Wall -Wextra -shared -fPIC $(pkg-config --cflags libpipewire-0.3) \
+            tools/pipewire-fault.c -o "$WORK/pipewire-fault.so" -ldl
+        LD_PRELOAD="$WORK/pipewire-fault.so" check "outbound video|video sink|returned original buffer" \
+            --seconds 4 --video VP8 --screen "$NODE"
+        grep -q 'returned original buffer before renegotiation' "$WORK/out"
+        node -e 'const out = require("node:fs").readFileSync(process.argv[1], "utf8");
+            const line = out.match(/video sink: (\{[^\n]+\})/);
+            if (!line || JSON.parse(line[1]).frames < 60) process.exit(1);' "$WORK/out"
+        log=$(sed -n 's/.*native logs in //p' "$WORK/out" | tail -1)
+        [ "$(grep -c 'DMA-BUF disabled for this capture (invalid plane descriptor)' "$log/vesktop_media.log")" = 1 ]
+        echo "== end PipeWire capture when shared memory does not resume"
+        kill "$GST"
+        gst-launch-1.0 -q videotestsrc is-live=true pattern=ball ! video/x-raw,format=BGRx,width=640,height=480,framerate=30/1 ! \
+            pipewiresink mode=provide stream-properties="properties,node.name=vesktop-voice-stall-test,media.class=Video/Source" > /dev/null 2>&1 &
+        GST=$!
+        sleep 2
+        NODE=$(pw-dump | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const n=JSON.parse(s).find(o=>o.info?.props?.["node.name"]==="vesktop-voice-stall-test");console.log(n?.id??"")})')
+        [ -n "$NODE" ] || exit 1
+        VV_TEST_PIPEWIRE_STALL=1 LD_PRELOAD="$WORK/pipewire-fault.so" check "desktop source ended|returned original buffer" \
+            --seconds 5 --video VP8 --screen "$NODE" --expect-source-end
+        log=$(sed -n 's/.*native logs in //p' "$WORK/out" | tail -1)
+        [ "$(grep -c 'shared-memory capture did not resume after DMA-BUF failure' "$log/vesktop_media.log")" = 1 ]
+    fi
     kill $GST
     GST=
     [ $status -eq 0 ] || exit 1

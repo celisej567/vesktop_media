@@ -26,21 +26,25 @@ void CallJs(Napi::Env env, Napi::Function fn, JsCallback::ArgsBuilder* data)
 
 void JsEnvInit(Napi::Env env)
 {
-    auto state = std::make_shared<EnvState>();
-    // read back by CurrentEnvState; freed with the environment
-    env.SetInstanceData(new std::shared_ptr<EnvState>(state));
+    auto held = std::make_unique<std::shared_ptr<EnvState>>(std::make_shared<EnvState>());
+    auto* environment = held.get();
+    env.SetInstanceData(environment);
+    held.release(); // Instance data owns the holder and outlives the cleanup hook.
     // When Node tears the environment down (a window reloading or closing, Vesktop restarting) it closes every
     // thread-safe function of it itself, and only then finalizes our objects; releasing or calling one afterwards is a
     // use of a destroyed mutex, which aborted the renderer (exit code 134) when "restart" was pressed. Cleanup hooks
     // run in reverse order of their registration: the ones of the thread-safe functions (registered later, as they
     // are created) run before this one, and the finalizers of our objects after all of them
-    napi_add_env_cleanup_hook(
+    const auto status = napi_add_env_cleanup_hook(
         env, [](void* arg) {
-            auto* held = static_cast<std::shared_ptr<EnvState>*>(arg);
-            (*held)->closing = true;
-            delete held;
+            auto& state = **static_cast<std::shared_ptr<EnvState>*>(arg);
+            state.closing = true;
+            // Destroy the JS reference on its own environment's thread. Media
+            // callbacks can keep EnvState alive after the environment is gone.
+            auto allocator = std::move(state.videoAllocator);
         },
-        new std::shared_ptr<EnvState>(state));
+        environment);
+    if (status != napi_ok) throw Napi::Error::New(env, "Unable to register media environment cleanup");
 }
 
 std::shared_ptr<EnvState> CurrentEnvState(Napi::Env env)
@@ -64,12 +68,13 @@ JsCallback::~JsCallback()
     if (!env_->closing) tsfn_.Release();
 }
 
-void JsCallback::Call(ArgsBuilder build)
+bool JsCallback::Call(ArgsBuilder build)
 {
-    if (env_->closing) return;
+    if (env_->closing) return false;
     auto* data = new ArgsBuilder(std::move(build));
     auto status = tsfn_.NonBlockingCall(data, CallJs);
     if (status != napi_ok) delete data;
+    return status == napi_ok;
 }
 
 json ToJson(const Napi::Value& value)

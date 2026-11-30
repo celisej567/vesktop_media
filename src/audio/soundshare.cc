@@ -444,17 +444,31 @@ void Soundshare::OnStreamState(pa_stream* s, void* p)
 {
     auto* input = static_cast<Input*>(p);
     auto* self = input->self;
-    switch (Pulse()->pa_stream_get_state(s)) {
-    case PA_STREAM_READY:
-        input->recording = true;
+    auto* pa = Pulse();
+    const auto state = pa->pa_stream_get_state(s);
+    switch (state) {
+    case PA_STREAM_READY: {
+        {
+            std::lock_guard lock(self->bufferMutex_);
+            input->recording = true;
+        }
         if (!self->attached_) {
             self->attached_ = true;
             if (self->events_.attached) self->events_.attached();
         }
         break;
+    }
     case PA_STREAM_FAILED:
-        VV_LOGW("soundshare", "stream %u failed", input->key);
+    case PA_STREAM_TERMINATED: {
+        if (state == PA_STREAM_FAILED)
+            VV_LOGW("soundshare", "stream %u failed: %s", input->key,
+                    pa->pa_strerror(pa->pa_context_errno(self->context_)));
+        std::lock_guard lock(self->bufferMutex_);
+        input->recording = false;
+        input->samples.clear();
+        input->primed = false;
         break;
+    }
     default:
         break;
     }

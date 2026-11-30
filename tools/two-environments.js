@@ -9,6 +9,7 @@ const { Worker, isMainThread, workerData } = require("worker_threads");
 
 function load(modulePath, logDir) {
     const m = require(path.resolve(modulePath));
+    m.setImageDataAllocator((width, height) => ({ width, height, data: new Uint8ClampedArray(4 * width * height) }));
     m.initialize({ logLevel: 2, logDirectory: logDir, dataDirectory: logDir, useFakeAudioCapture: true, useFakeVideoCapture: true });
     return m;
 }

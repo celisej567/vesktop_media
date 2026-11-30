@@ -68,7 +68,7 @@ resolution (no limit). A stream therefore always encodes while it broadcasts.
 
 ## Encoders
 
-`CreateVideoEncoderFactory` wraps each encoder in libwebrtc's `SimulcastEncoderAdapter`, which runs one encoder per
+`EncoderFactory` wraps each encoder in libwebrtc's `SimulcastEncoderAdapter`, which runs one encoder per
 layer:
 
 | Codec | Encoder |
@@ -125,6 +125,11 @@ families that open here, from `getVideoEncoders().available` (every working enco
   than 15 % (the pacer would hold back what the encoder makes beyond the estimate), for a rise of more than 25 % at
   most every 3 s;
 * it reports no QP, so libwebrtc's QP-based quality scaler is off for it.
+
+A failed open, send or receive operation excludes that backend for the current layer initialization. The layer
+tries the remaining implementations of the negotiated codec with its actual configuration. A successful replacement
+requests a new keyframe. When no implementation opens, Vesktop invokes `setOnVideoEncoderFallbackCallback` so
+Discord can renegotiate.
 
 ### Tuning
 
@@ -204,3 +209,21 @@ denoising.
   stamped just before a repeat could otherwise reach the encoder just after it;
 * it also hands every (unscaled) frame to the JS preview sink of its stream id: the camera preview in the settings,
   the preview of one's own stream, or both for a camera streamed with Go Live.
+
+For the bundled Linux FFmpeg, libx264 and NVENC can retain reference-counted
+I420 planes from WebRTC. This avoids libavcodec allocating and copying an
+unowned input frame. NVENC still copies those planes into its own input
+buffer. The encoder timing field `referencedI420Bytes` counts accepted frames
+that used the retained CPU planes.
+
+An individual FFmpeg send returning EAGAIN does not disable its backend.
+The encoder drains available output and treats a received packet as
+progress. After eight consecutive input rejections with no packet, the
+layer tries its existing same-codec fallback and requests a fresh keyframe.
+
+
+## Switching capture input during a stream
+
+A change between CPU I420 and CUDA NV12 can reopen the FFmpeg encoder for each affected simulcast layer. The layer clears pending metadata for the old context and requests an IDR. The outgoing packet keeps the RTP timestamp of the corresponding WebRTC input frame. Reference-counted CUDA frames keep their pools alive while any consumer holds them.
+
+A failed CUDA encoder can reopen with CPU-backed input and retry the CUDA path after a short delay. If the hybrid NVENC path also fails, the existing same-codec fallback can continue on software. A later CUDA probe can open a replacement context while the software encoder continues to run.

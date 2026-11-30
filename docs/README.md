@@ -9,9 +9,9 @@ building, running and testing in short; these pages explain the design.
 | [02 Build and toolchain](02-build.md) | libwebrtc and Chromium's libc++, the dependencies, our FFmpeg, RNNoise and DeepFilterNet, relocatable and portable builds |
 | [03 Audio](03-audio.md) | the engine, audio device, processing and the noise models (standard, RNNoise, DeepFilterNet), voice activity and the send gate, playout mixer, mic test, voice messages, stream audio (soundshare) |
 | [04 Connection and transport](04-connection.md) | `VoiceConnection`: UDP, IP discovery, pings, transport encryption, DAVE, receive streams, who is speaking, bandwidth estimation, stats |
-| [05 Video send](05-video-send.md) | simulcast layers, the layer plan, encoders (VP8, H.264, H.265), sharp and smooth streams, bitrate |
+| [05 Video send](05-video-send.md) | simulcast layers, the layer plan, encoders (VP8, H.264, H.265), sharp and smooth streams, bitrate, runtime switching between I420 and CUDA NV12 |
 | [06 Video receive](06-video-receive.md) | decoders, the key frame watchdog, frame sinks, how frames reach Discord's UI |
-| [07 Capture](07-capture.md) | the screen share picker (xdg-desktop-portal), PipeWire capture, cameras |
+| [07 Capture](07-capture.md) | the screen share picker (xdg-desktop-portal), PipeWire capture, GPU-resident frame ownership, cameras |
 | [08 Vesktop integration](08-vesktop.md) | loading the module, the `DiscordNative` shim, the patches, the Go Live flow, the extensions, the noise suppression setting and the call panel button |
 | [09 Diagnostics and tests](09-diagnostics.md) | the log and how to read it, the fake SFU and `scripts/test.sh` |
 | [10 Open problems](10-open-problems.md) | what is not solved or not verified yet |

@@ -7,12 +7,45 @@
 
 #include <memory>
 #include <string>
+#include <vector>
+#include <cstdint>
 
 namespace vv {
 
 enum class FfmpegCodec { H264, H265 };
 
+struct VideoDecoderPreference {
+    std::string backend;
+    std::string device;
+
+    bool operator==(const VideoDecoderPreference&) const = default;
+};
+
+struct FfmpegDecodeMode {
+    int profileId;
+    int width;
+    int height;
+    unsigned formatIndex;
+
+    bool operator==(const FfmpegDecodeMode&) const = default;
+};
+
+struct FfmpegDecodeBackend {
+    std::string name;
+    bool declared;
+    uint64_t initialized;
+    uint64_t processed;
+    uint64_t dmaBufExportProbes;
+    uint64_t dmaBufExports;
+    std::vector<std::string> readbackFormats;
+    std::vector<FfmpegDecodeMode> observedModes;
+};
+
+const char* FfmpegReadbackFormatName(unsigned index);
+unsigned FfmpegReadbackBitDepth(unsigned index);
+
 bool FfmpegCanDecode(FfmpegCodec codec);
-std::unique_ptr<webrtc::VideoDecoder> CreateFfmpegDecoder(FfmpegCodec codec);
+std::vector<FfmpegDecodeBackend> FfmpegDecodeBackends(FfmpegCodec codec);
+std::unique_ptr<webrtc::VideoDecoder> CreateFfmpegDecoder(FfmpegCodec codec, const VideoDecoderPreference& preference);
 
 } // namespace vv

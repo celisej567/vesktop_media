@@ -22,6 +22,7 @@
 #include "engine/engine.h"
 #include "transport/crypto.h"
 #include "transport/udp_socket.h"
+#include "video/ffmpeg.h"
 
 namespace webrtc {
 class Call;
@@ -128,6 +129,8 @@ private:
     struct VideoStream {
         webrtc::VideoReceiveStreamInterface* stream = nullptr;
         std::unique_ptr<RemoteVideoSink> sink;
+        std::unique_ptr<DecoderFactory> decoderFactory;
+        VideoDecoderPreference decoderPreference;
         json decoders; // videoDecoders it was created with
         webrtc::RepeatingTaskHandle watchdog; // key frame requests until the first frame, then the receive line
     };
@@ -160,6 +163,7 @@ private:
     void OnVideoSeen(uint32_t ssrc, bool silent = false);
     void SetVideoSendOptions(const json& options); // JS thread, from setTransportOptions
     webrtc::Transport* RtpTransport();
+    void ReportVideoEncoderFallback(const std::string& codecName);
     void UpdateVideoSend();        // worker
     void DestroyVideoSendStream(); // worker
     void ReportSelfVideo(uint32_t ssrc, const json& streams);
@@ -232,7 +236,7 @@ private:
     bool fec_ = true;
     int minimumJitterMs_ = 0;
     json videoDecoders_;
-    std::unique_ptr<DecoderFactory> decoderFactory_;
+    json videoDecoderPreferences_ = json::object(); // worker: keyed by RTP video SSRC
 
     // video send (worker thread)
     VideoSendOptions videoSendOptions_;
@@ -262,6 +266,7 @@ private:
     std::unique_ptr<webrtc::VideoEncoderFactory> encoderFactory_;
     std::unique_ptr<webrtc::VideoBitrateAllocatorFactory> bitrateAllocatorFactory_;
     webrtc::scoped_refptr<VideoFrameEncryptor> videoEncryptor_;
+    std::mutex encoderFallbackMutex_;
     std::set<std::string> encoderFallbacksReported_;
     json lastSelfVideo_;
     std::string videoCname_;

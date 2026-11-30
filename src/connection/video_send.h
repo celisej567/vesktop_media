@@ -24,7 +24,6 @@ private:
 };
 
 // Encoders we can create (VP8: libvpx, H.264 / H.265: FFmpeg), each wrapped in a SimulcastEncoderAdapter for the simulcast layers
-std::unique_ptr<webrtc::VideoEncoderFactory> CreateVideoEncoderFactory();
 // Discord codec name ("AV1X", "H264", …) we can encode, as libwebrtc names it; "" if none
 std::string EncodableCodec(const std::string& discordName);
 

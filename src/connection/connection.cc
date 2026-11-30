@@ -272,7 +272,6 @@ Connection::Connection(std::string userId, const json& options, JsCallbackPtr on
     dave_->AssignSsrc(ssrc_, discord::dave::Codec::Opus);
 
     gate_ = webrtc::make_ref_counted<FrameGate>(this);
-    decoderFactory_ = std::make_unique<DecoderFactory>();
     transport_ = std::make_unique<MediaTransport>(this);
 
     auto resolved = SocketAddress::Resolve(address, port);
@@ -509,8 +508,17 @@ void Connection::UpdateVideoStreams(RemoteUser& user, bool recreate)
     if (!user.videoDisabled)
         for (auto v : user.videoSsrcs)
             if (v) wanted.insert(v);
+    const auto preferenceFor = [this](uint32_t ssrc) {
+        VideoDecoderPreference preference;
+        const auto entry = videoDecoderPreferences_.find(std::to_string(ssrc));
+        if (entry == videoDecoderPreferences_.end() || !entry->is_object()) return preference;
+        preference.backend = Get<std::string>(*entry, "backend", "auto");
+        preference.device = Get<std::string>(*entry, "device", "");
+        return preference;
+    };
     for (auto it = user.video.begin(); it != user.video.end();) {
-        if (wanted.count(it->first) && (!recreate || it->second.decoders == videoDecoders_)) {
+        if (wanted.count(it->first) && (!recreate ||
+            (it->second.decoders == videoDecoders_ && it->second.decoderPreference == preferenceFor(it->first)))) {
             ++it;
             continue;
         }
@@ -541,7 +549,9 @@ void Connection::UpdateVideoStreams(RemoteUser& user, bool recreate)
         VideoStream vs;
         vs.sink = std::make_unique<RemoteVideoSink>(this, user.id, ssrc);
         vs.decoders = videoDecoders_;
-        webrtc::VideoReceiveStreamInterface::Config config(transport_.get(), decoderFactory_.get());
+        vs.decoderPreference = preferenceFor(ssrc);
+        vs.decoderFactory = std::make_unique<DecoderFactory>(vs.decoderPreference);
+        webrtc::VideoReceiveStreamInterface::Config config(transport_.get(), vs.decoderFactory.get());
         config.rtp.remote_ssrc = ssrc;
         config.rtp.rtx_ssrc = ssrc + 1;
         config.rtp.rtx_associated_payload_types = rtx;
@@ -692,46 +702,55 @@ void Connection::SetTransportOptions(const json& o)
         else VV_LOGE("conn", "unsupported encryption settings (mode %s, key %zu bytes)", Get<std::string>(e, "mode", "").c_str(), key.size());
     }
 
-    bool sendChanged = false, receiveChanged = false;
-    if (o.contains("audioEncoder") && o["audioEncoder"].is_object()) {
-        audioEncoder_ = o["audioEncoder"];
-        if (Get(audioEncoder_, "rate", 0) > 0 && !o.contains("encodingVoiceBitRate")) voiceBitrate_ = Get(audioEncoder_, "rate", voiceBitrate_);
-        sendChanged = true;
-    }
-    if (o.contains("encodingVoiceBitRate")) {
-        int b = std::clamp(Get(o, "encodingVoiceBitRate", voiceBitrate_), 6000, 510000);
-        sendChanged |= b != voiceBitrate_;
-        voiceBitrate_ = b;
-    }
-    if (o.contains("vesktopAudioBitrate")) {
-        int b = std::max(0, Get(o, "vesktopAudioBitrate", 0));
-        if (b > 0) b = std::clamp(b, 6000, 510000);
-        sendChanged |= b != audioBitrateOverride_;
-        audioBitrateOverride_ = b;
-        VV_LOGI("conn", "audio bitrate override: %d", b);
-    }
-    if (o.contains("fec")) {
-        bool f = Get(o, "fec", fec_);
-        sendChanged |= f != fec_;
-        fec_ = f;
-    }
-    if (o.contains("audioDecoders")) {
-        audioDecoders_ = o["audioDecoders"];
-        receiveChanged = true;
-    }
-    bool videoChanged = false;
-    if (o.contains("videoDecoders") && o["videoDecoders"] != videoDecoders_) {
-        videoDecoders_ = o["videoDecoders"];
-        VV_LOGI("video", "video decoders: %s", videoDecoders_.dump().c_str());
-        videoChanged = true;
-    }
-    if (o.contains("minimumJitterBufferLevel")) {
-        minimumJitterMs_ = std::max(0, Get(o, "minimumJitterBufferLevel", 0));
-        receiveChanged = true;
-    }
-    if (sendChanged || receiveChanged || videoChanged) {
-        Engine::Get().Worker()->PostTask([this, sendChanged, receiveChanged, videoChanged] {
-            if (!call_) return;
+    bool hasStreamOptions = false;
+    for (auto* key : {"audioEncoder", "encodingVoiceBitRate", "vesktopAudioBitrate", "fec", "audioDecoders",
+                      "videoDecoders", "vesktopVideoDecoderPreferences", "minimumJitterBufferLevel"})
+        hasStreamOptions |= o.contains(key);
+    if (hasStreamOptions) {
+        Engine::Get().Worker()->PostTask([this, o] {
+            bool sendChanged = false, receiveChanged = false;
+            if (o.contains("audioEncoder") && o["audioEncoder"].is_object()) {
+                audioEncoder_ = o["audioEncoder"];
+                if (Get(audioEncoder_, "rate", 0) > 0 && !o.contains("encodingVoiceBitRate")) voiceBitrate_ = Get(audioEncoder_, "rate", voiceBitrate_);
+                sendChanged = true;
+            }
+            if (o.contains("encodingVoiceBitRate")) {
+                int b = std::clamp(Get(o, "encodingVoiceBitRate", voiceBitrate_), 6000, 510000);
+                sendChanged |= b != voiceBitrate_;
+                voiceBitrate_ = b;
+            }
+            if (o.contains("vesktopAudioBitrate")) {
+                int b = std::max(0, Get(o, "vesktopAudioBitrate", 0));
+                if (b > 0) b = std::clamp(b, 6000, 510000);
+                sendChanged |= b != audioBitrateOverride_;
+                audioBitrateOverride_ = b;
+                VV_LOGI("conn", "audio bitrate override: %d", b);
+            }
+            if (o.contains("fec")) {
+                bool f = Get(o, "fec", fec_);
+                sendChanged |= f != fec_;
+                fec_ = f;
+            }
+            if (o.contains("audioDecoders")) {
+                audioDecoders_ = o["audioDecoders"];
+                receiveChanged = true;
+            }
+            bool videoChanged = false;
+            if (o.contains("videoDecoders") && o["videoDecoders"] != videoDecoders_) {
+                videoDecoders_ = o["videoDecoders"];
+                VV_LOGI("video", "video decoders: %s", videoDecoders_.dump().c_str());
+                videoChanged = true;
+            }
+            if (auto preferences = o.find("vesktopVideoDecoderPreferences");
+                preferences != o.end() && preferences->is_object() && *preferences != videoDecoderPreferences_) {
+                videoDecoderPreferences_ = *preferences;
+                videoChanged = true;
+            }
+            if (o.contains("minimumJitterBufferLevel")) {
+                minimumJitterMs_ = std::max(0, Get(o, "minimumJitterBufferLevel", 0));
+                receiveChanged = true;
+            }
+            if (!call_ || !(sendChanged || receiveChanged || videoChanged)) return;
             if (sendChanged) ConfigureSendStream();
             std::lock_guard lock(usersMutex_);
             for (auto& [id, user] : users_) {

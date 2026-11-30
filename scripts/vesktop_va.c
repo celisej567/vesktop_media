@@ -73,6 +73,7 @@ VV_VA_FUNCTIONS(VV_TRAMPOLINE)
 
 static pthread_once_t gOnce = PTHREAD_ONCE_INIT;
 static VADisplay (*gGetDisplayDRM)(int);
+static VAStatus (*gExportSurfaceHandle)(VADisplay, VASurfaceID, uint32_t, uint32_t, void*);
 static VAStatus (*gMapBuffer2)(VADisplay, VABufferID, void**, uint32_t);
 static VAStatus (*gSyncBuffer)(VADisplay, VABufferID, uint64_t);
 
@@ -95,6 +96,7 @@ static void Load(void)
     if (!getDisplay) return;
     memcpy(vv_va_table, table, sizeof(table));
     // newer than some libva FFmpeg works with: replaced below when missing
+    gExportSurfaceHandle = (VAStatus(*)(VADisplay, VASurfaceID, uint32_t, uint32_t, void*))dlsym(va, "vaExportSurfaceHandle");
     gMapBuffer2 = (VAStatus(*)(VADisplay, VABufferID, void**, uint32_t))dlsym(va, "vaMapBuffer2");
     gSyncBuffer = (VAStatus(*)(VADisplay, VABufferID, uint64_t))dlsym(va, "vaSyncBuffer");
     gGetDisplayDRM = getDisplay;
@@ -117,4 +119,10 @@ VAStatus vaMapBuffer2(VADisplay dpy, VABufferID buf_id, void** pbuf, uint32_t fl
 VAStatus vaSyncBuffer(VADisplay dpy, VABufferID buf_id, uint64_t timeout_ns)
 {
     return gSyncBuffer ? gSyncBuffer(dpy, buf_id, timeout_ns) : VA_STATUS_ERROR_UNIMPLEMENTED;
+}
+
+
+VAStatus vaExportSurfaceHandle(VADisplay dpy, VASurfaceID surface, uint32_t type, uint32_t flags, void* descriptor)
+{
+    return gExportSurfaceHandle ? gExportSurfaceHandle(dpy, surface, type, flags, descriptor) : VA_STATUS_ERROR_UNIMPLEMENTED;
 }

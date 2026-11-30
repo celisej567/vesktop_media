@@ -136,8 +136,11 @@ function addCallbackSink(sinkId, streamId, fn) {
     sinks.set(sinkId, fn);
     if (!first) return;
     setVideoOutputSink(streamId, image => {
-        for (const cb of callbackSinks.get(streamId)?.values() ?? []) cb?.(image);
-        signalVideoOutputSinkReady(streamId);
+        try {
+            for (const cb of callbackSinks.get(streamId)?.values() ?? []) cb?.(image);
+        } finally {
+            signalVideoOutputSinkReady(streamId);
+        }
     }, true);
     notifySinks(streamId);
 }

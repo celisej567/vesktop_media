@@ -46,6 +46,8 @@ ASCII. There is no `RTLD_DEEPBIND` and no need for it: a DLL's imports bind to t
   `avcodec-NN.dll` from its own directory only; Electron's `ffmpeg.dll` (H.264 decoding only) is the fallback for
   decoding. The full build is large (avcodec is ~115 MB); a cut-down build like Linux' needs MSYS2 and is not set up.
   The rest of BtbN's build (with `ffmpeg.exe`) stays in `third_party\ffmpeg-win\tools` for the tests and is not shipped.
+  If the pinned upstream autobuild is retired, set `VESKTOP_FFMPEG_ARCHIVE` to a saved copy of the exact ZIP.
+  The build checks the same pinned SHA-256 for this input.
 * **RNNoise**: its portable C sources compiled with clang-cl into `vesktop_rnnoise.dll` (only `rnnoise_*` exported;
   no x86 run-time dispatch yet). **DeepFilterNet**: the same patched C API as on Linux, a cargo cdylib with the static
   CRT, `vesktop_deepfilter.dll`. Both by `scripts/build-denoise.ps1`; it clones without line-ending conversion, or the
@@ -83,6 +85,8 @@ capture runs on a thread of its own at up to 60 frames a second; `FrameSource` s
 that is closed ends the stream (checked on every frame: WGC can keep handing out the last frame).
 
 Captures need the user's desktop: a process in session 0 (a service, an SSH session) gets no frames.
+
+Windows desktop capture supplies CPU-backed frames to the selected encoder. With a supported adapter the encoder can upload frames to NVENC or AMF. The live Hybrid, GPU-resident and Auto capture selector belongs to the Linux PipeWire/EGL pipeline. Windows keeps its desktop capture settings and its separate encoder selection.
 
 The module runs in the renderer process, which is in the background while the user streams a game. Chromium lowers a
 background renderer's priority and Windows then runs it on efficiency cores with coalesced timers, so libwebrtc's

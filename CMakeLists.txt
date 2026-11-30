@@ -54,6 +54,7 @@ else()
         src/audio/soundshare.cc
         src/capture/camera_v4l2.cc
         src/capture/egl_dmabuf.cc
+        src/video/cuda_nv12.cc
         src/capture/gio_api.cc
         src/capture/pipewire_capturer.cc
         src/capture/portal.cc)
@@ -132,7 +133,25 @@ else()
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(GIO REQUIRED gio-unix-2.0)
     pkg_check_modules(PIPEWIRE REQUIRED libpipewire-0.3)
-    target_include_directories(vesktop_media SYSTEM PRIVATE ${GIO_INCLUDE_DIRS} ${PIPEWIRE_INCLUDE_DIRS})
+    pkg_check_modules(DRM REQUIRED libdrm)
+    pkg_check_modules(EGL REQUIRED egl glesv2)
+    target_include_directories(vesktop_media SYSTEM PRIVATE
+        ${GIO_INCLUDE_DIRS} ${PIPEWIRE_INCLUDE_DIRS} ${DRM_INCLUDE_DIRS} ${EGL_INCLUDE_DIRS})
+
+    include(CheckCSourceCompiles)
+    set(CMAKE_REQUIRED_INCLUDES ${PIPEWIRE_INCLUDE_DIRS})
+    check_c_source_compiles([=[
+        #include <spa/buffer/buffer.h>
+        #include <spa/param/buffers.h>
+        int main(void) {
+            struct spa_meta_sync_timeline timeline = {0};
+            return (int)timeline.acquire_point + SPA_META_SyncTimeline + SPA_DATA_SyncObj + SPA_PARAM_BUFFERS_metaType;
+        }
+    ]=] VV_HAVE_PIPEWIRE_SYNC_TIMELINE)
+    unset(CMAKE_REQUIRED_INCLUDES)
+    if(VV_HAVE_PIPEWIRE_SYNC_TIMELINE)
+        target_compile_definitions(vesktop_media PRIVATE VV_HAVE_PIPEWIRE_SYNC_TIMELINE)
+    endif()
 
     target_link_libraries(vesktop_media PRIVATE
         "${VV_DEPS_DIR}/lib/libdave.a"
@@ -144,7 +163,9 @@ else()
         "${VV_WEBRTC_DIR}/lib/libwebrtc.a"
         pthread dl m)
     # Node-API symbols come from the host process; keep our own (and libwebrtc's libc++) private
-    target_link_options(vesktop_media PRIVATE -Wl,--exclude-libs,ALL -Wl,-z,undefs -Wl,--gc-sections -static-libgcc)
+    # Engine::Get owns process-wide WebRTC threads. A worker can unload the
+    # last Node environment while those threads are still executing this DSO.
+    target_link_options(vesktop_media PRIVATE -Wl,-z,nodelete -Wl,--exclude-libs,ALL -Wl,-z,undefs -Wl,--gc-sections -static-libgcc)
 endif()
 
 add_custom_command(TARGET vesktop_media POST_BUILD

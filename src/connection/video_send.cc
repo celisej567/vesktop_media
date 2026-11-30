@@ -50,6 +50,8 @@ std::string RandomCname()
 // VP8 (libvpx), H.264 / H.265 (FFmpeg: NVENC or the CPU, video/ffmpeg_encoder.h)
 class CodecFactory : public webrtc::VideoEncoderFactory {
 public:
+    explicit CodecFactory(std::function<void(const std::string&)> onExhausted)
+        : onExhausted_(std::move(onExhausted)) {}
     std::vector<webrtc::SdpVideoFormat> GetSupportedFormats() const override
     {
         std::vector<webrtc::SdpVideoFormat> formats = {webrtc::SdpVideoFormat("VP8")};
@@ -60,14 +62,20 @@ public:
     std::unique_ptr<webrtc::VideoEncoder> Create(const webrtc::Environment& env, const webrtc::SdpVideoFormat& format) override
     {
         if (format.name == "VP8") return webrtc::CreateVp8Encoder(env);
-        if (format.name == "H264") return CreateFfmpegEncoder(EncodeCodec::H264);
-        if (format.name == "H265") return CreateFfmpegEncoder(EncodeCodec::H265);
+        if (format.name == "H264" || format.name == "H265")
+            return CreateFfmpegEncoder(format.name == "H264" ? EncodeCodec::H264 : EncodeCodec::H265,
+                                       [notify = onExhausted_, name = format.name] { notify(name); });
         return nullptr;
     }
+
+private:
+    std::function<void(const std::string&)> onExhausted_;
 };
 
 class EncoderFactory : public webrtc::VideoEncoderFactory {
 public:
+    explicit EncoderFactory(std::function<void(const std::string&)> onExhausted)
+        : inner_(std::move(onExhausted)) {}
     std::vector<webrtc::SdpVideoFormat> GetSupportedFormats() const override { return inner_.GetSupportedFormats(); }
     std::unique_ptr<webrtc::VideoEncoder> Create(const webrtc::Environment& env, const webrtc::SdpVideoFormat& format) override
     {
@@ -215,11 +223,6 @@ webrtc::DegradationPreference Degradation(int discord)
 } // namespace
 
 // ------------------------------------------------------------------------------------------ helpers
-
-std::unique_ptr<webrtc::VideoEncoderFactory> CreateVideoEncoderFactory()
-{
-    return std::make_unique<EncoderFactory>();
-}
 
 std::string EncodableCodec(const std::string& name)
 {
@@ -425,6 +428,19 @@ void Connection::SetVideoSendOptions(const json& o)
 
 // ------------------------------------------------------------------------------------------ worker
 
+void Connection::ReportVideoEncoderFallback(const std::string& codecName)
+{
+    if (destroyed_) return;
+    {
+        std::lock_guard lock(encoderFallbackMutex_);
+        if (!encoderFallbacksReported_.insert(codecName).second) return;
+    }
+    VV_LOGW("video", "cannot encode %s, asking for a fallback", codecName.c_str());
+    callbacks.encoderFallback.Call([codecName](Napi::Env env) {
+        return JsCallback::Args{Napi::String::New(env, codecName)};
+    });
+}
+
 void Connection::UpdateVideoSend()
 {
     if (!call_) return;
@@ -450,11 +466,7 @@ void Connection::UpdateVideoSend()
 
     bool want = videoBroadcast_ && source && !layers.empty() && !codecName.empty() && payloadType > 0;
     if (want && EncodableCodec(codecName).empty()) {
-        // JS drops the codec and renegotiates (setOnVideoEncoderFallbackCallback)
-        if (encoderFallbacksReported_.insert(codecName).second) {
-            VV_LOGW("video", "cannot encode %s, asking for a fallback", codecName.c_str());
-            callbacks.encoderFallback.Call([codecName](Napi::Env env) { return JsCallback::Args{Napi::String::New(env, codecName)}; });
-        }
+        ReportVideoEncoderFallback(codecName);
         want = false;
     }
 
@@ -475,7 +487,9 @@ void Connection::UpdateVideoSend()
     }
 
     if (!encoderFactory_) {
-        encoderFactory_ = CreateVideoEncoderFactory();
+        encoderFactory_ = std::make_unique<EncoderFactory>([this](const std::string& codec) {
+            ReportVideoEncoderFallback(codec);
+        });
         bitrateAllocatorFactory_ = webrtc::CreateBuiltinVideoBitrateAllocatorFactory();
         videoEncryptor_ = webrtc::make_ref_counted<VideoFrameEncryptor>(this);
         videoCname_ = RandomCname();
@@ -541,6 +555,11 @@ void Connection::UpdateVideoSend()
                        {"min", o.minBitrate}, {"max", o.maxBitrate}, {"deg", o.degradation}, {"px", o.sinkWantsPixels},
                        {"pxfps", o.sinkWantsFps}, {"kf", o.keyframeIntervalMs}, {"always", o.alwaysSend},
                        {"override", o.bitrateOverride}};
+    if (source->is_screencast()) {
+        const bool nvenc = (codec == "H264" && FfmpegEncoderName(EncodeCodec::H264) == "h264_nvenc") ||
+                           (codec == "H265" && FfmpegEncoderName(EncodeCodec::H265) == "hevc_nvenc");
+        source->SetCudaConsumer(nvenc);
+    }
     source->SetOutputFormat(o.width, o.height, o.fps);
 
     if (!videoSendStream_) {
@@ -640,6 +659,7 @@ void Connection::DestroyVideoSendStream()
         videoSendStream_ = nullptr;
         videoSendKey_ = nullptr;
         videoEncoderKey_ = nullptr;
+        if (videoSendSource_) videoSendSource_->SetCudaConsumer(false);
         videoSendSource_ = nullptr;
         VV_LOGI("video", "video send stream destroyed");
     }

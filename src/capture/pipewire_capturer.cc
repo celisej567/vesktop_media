@@ -13,7 +13,7 @@
 #include <libyuv/convert.h>
 #include <rtc_base/time_utils.h>
 
-#include <drm/drm_fourcc.h>
+#include <drm_fourcc.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -179,6 +179,7 @@ bool DmaBufWanted()
     return !v || strcmp(v, "0") != 0;
 }
 
+#ifdef VV_HAVE_PIPEWIRE_SYNC_TIMELINE
 // The explicit sync timeline of a buffer, when it was negotiated: the metadata and the acquire / release sync object
 // fds (the buffer's last two datas)
 struct SyncTimeline {
@@ -199,6 +200,7 @@ SyncTimeline FindSyncTimeline(spa_buffer* buffer)
     t.releaseFd = static_cast<int>(release.fd);
     return t;
 }
+#endif
 
 // What we accept: with `egl`, each RGB format as a DMA-BUF with the modifiers the GPU imports (the compositor, which
 // allocates, picks one: DONT_FIXATE), then any of them in shared memory. At most `maxFps` frames a second (the
@@ -214,6 +216,7 @@ std::vector<const spa_pod*> BuildFormats(spa_pod_builder* b, const EglDmaBuf* eg
     if (egl) {
         for (auto& f : kRgbFormats) {
             auto mods = egl->Modifiers(f.drm);
+            if (mods.empty()) continue;
             spa_pod_frame frame, choice;
             spa_pod_builder_push_object(b, &frame, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat);
             spa_pod_builder_add(b, SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video), SPA_FORMAT_mediaSubtype,
@@ -262,7 +265,9 @@ struct PipeWireCapturer::Impl {
     // whether reading one failed (back to shared memory for good)
     std::unique_ptr<EglDmaBuf> egl;
     bool dmabufFormat = false;
-    bool dmabufFailed = false;
+    const char* dmaBufFailure = nullptr;
+    unsigned consecutiveAcquireFailures = 0;
+    std::atomic<int64_t> sharedMemoryDeadlineUs{0};
     bool explicitSync = false; // buffers come with a SyncTimeline
     int maxFps = 0;            // the rate the formats were offered with (the frame source's output rate)
     // what the compositor sent in the last 5 s (pipewire thread)
@@ -272,6 +277,29 @@ struct PipeWireCapturer::Impl {
     uint64_t statsLastPts = 0;
     int64_t statsIntervalSumUs = 0, statsIntervalMaxUs = 0;
     int statsIntervals = 0;
+    const bool timingEnabled = [] {
+        const char* value = getenv("VESKTOP_MEDIA_PIPEWIRE_TIMING");
+        return value && strcmp(value, "1") == 0;
+    }();
+    struct {
+        unsigned acquireCalls = 0, acquireFailures = 0, releaseCalls = 0, releaseFailures = 0;
+        unsigned gpuFrames = 0, cpuFrames = 0;
+        int64_t acquireUs = 0, releaseUs = 0, submissionUs = 0, readbackUs = 0, cpuConversionUs = 0, pushUs = 0;
+        uint64_t readbackBytes = 0;
+    } timing;
+
+    void LogTiming() const
+    {
+        if (!timingEnabled || !(timing.gpuFrames || timing.cpuFrames || timing.acquireCalls || timing.releaseCalls)) return;
+        VV_LOGI("pipewire", "capture timing: gpuFrames=%u cpuFrames=%u acquireCalls=%u acquireFailures=%u acquireUs=%lld "
+                            "releaseCalls=%u releaseFailures=%u releaseUs=%lld submissionUs=%lld readbackUs=%lld "
+                            "readbackBytes=%llu cpuConversionUs=%lld pushUs=%lld",
+                timing.gpuFrames, timing.cpuFrames, timing.acquireCalls, timing.acquireFailures,
+                static_cast<long long>(timing.acquireUs), timing.releaseCalls, timing.releaseFailures,
+                static_cast<long long>(timing.releaseUs), static_cast<long long>(timing.submissionUs),
+                static_cast<long long>(timing.readbackUs), static_cast<unsigned long long>(timing.readbackBytes),
+                static_cast<long long>(timing.cpuConversionUs), static_cast<long long>(timing.pushUs));
+    }
 
     // what the source offers (logged once): the answer to "no more input formats"
     pw_registry* registry = nullptr;
@@ -359,7 +387,7 @@ struct PipeWireCapturer::Impl {
 
     // last frame, repeated while the screen does not change (the compositor only sends damage)
     std::mutex lastMutex;
-    webrtc::scoped_refptr<webrtc::I420Buffer> last;
+    webrtc::scoped_refptr<webrtc::VideoFrameBuffer> last;
     int64_t lastPushUs = 0;
     std::thread repeater;
     std::atomic<bool> running{false};
@@ -384,10 +412,13 @@ struct PipeWireCapturer::Impl {
     // VESKTOP_MEDIA_PIPEWIRE_DUMP=<file>: the 60th converted frame goes there as raw I420 (comparing the shared memory
     // and DMA-BUF paths)
     int dumpCountdown = 60;
-    void MaybeDump(const webrtc::I420Buffer& b)
+    void MaybeDump(webrtc::VideoFrameBuffer& frame)
     {
         const char* path = getenv("VESKTOP_MEDIA_PIPEWIRE_DUMP");
         if (!path || dumpCountdown <= 0 || --dumpCountdown > 0) return;
+        auto i420 = frame.ToI420();
+        if (!i420) return;
+        auto& b = *i420;
         FILE* f = fopen(path, "wb");
         if (!f) return;
         for (int y = 0; y < b.height(); y++) fwrite(b.DataY() + y * b.StrideY(), 1, b.width(), f);
@@ -397,7 +428,7 @@ struct PipeWireCapturer::Impl {
         VV_LOGI("pipewire", "frame dumped to %s (%dx%d I420)", path, b.width(), b.height());
     }
 
-    void Push(webrtc::scoped_refptr<webrtc::I420Buffer> buffer)
+    void Push(webrtc::scoped_refptr<webrtc::VideoFrameBuffer> buffer)
     {
         int64_t now = webrtc::TimeMicros();
         sink->PushFrame(webrtc::VideoFrame::Builder().set_video_frame_buffer(buffer).set_timestamp_us(now).build());
@@ -405,6 +436,13 @@ struct PipeWireCapturer::Impl {
         std::lock_guard lock(lastMutex);
         last = buffer;
         lastPushUs = now;
+    }
+
+    void PushCaptured(const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& buffer)
+    {
+        const auto start = timingEnabled ? webrtc::TimeMicros() : 0;
+        Push(buffer);
+        if (timingEnabled) timing.pushUs += webrtc::TimeMicros() - start;
     }
 
     static void OnStateChanged(void* data, pw_stream_state, pw_stream_state state, const char* error)
@@ -424,7 +462,9 @@ struct PipeWireCapturer::Impl {
         if (spa_format_parse(param, &mediaType, &mediaSubtype) < 0 || mediaType != SPA_MEDIA_TYPE_video ||
             mediaSubtype != SPA_MEDIA_SUBTYPE_raw)
             return;
-        spa_format_video_raw_parse(param, &self->format);
+        spa_video_info_raw format{};
+        if (spa_format_video_raw_parse(param, &format) < 0) return;
+        self->format = format;
         self->dmabufFormat = spa_pod_find_prop(param, nullptr, SPA_FORMAT_VIDEO_modifier) != nullptr;
         VV_LOGI("pipewire", "format: %ux%u, video format %u, %u/%u fps, max %u/%u, %s", self->format.size.width,
                 self->format.size.height, self->format.format, self->format.framerate.num, self->format.framerate.denom,
@@ -435,6 +475,7 @@ struct PipeWireCapturer::Impl {
         spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
         const spa_pod* params[5];
         uint32_t n = 0;
+#ifdef VV_HAVE_PIPEWIRE_SYNC_TIMELINE
         // Explicit sync first (the producer signals when a frame is rendered, we signal when we are done with it:
         // nobody waits for the GPU), required by its buffer layout (mandatory metaType); the plain layout after it
         // (VESKTOP_MEDIA_PIPEWIRE_EXPLICIT_SYNC=0 leaves it out, for comparisons)
@@ -451,6 +492,7 @@ struct PipeWireCapturer::Impl {
                 &b, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta, SPA_PARAM_META_type, SPA_POD_Id(SPA_META_SyncTimeline),
                 SPA_PARAM_META_size, SPA_POD_Int(sizeof(spa_meta_sync_timeline))));
         }
+#endif
         params[n++] = static_cast<const spa_pod*>(spa_pod_builder_add_object(
             &b, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers, SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(8, 2, 16),
             SPA_PARAM_BUFFERS_dataType,
@@ -465,6 +507,7 @@ struct PipeWireCapturer::Impl {
     {
         auto* self = static_cast<Impl*>(data);
         auto* pw = Pw();
+        const bool alreadyFallingBack = self->dmaBufFailure != nullptr;
         pw_buffer* newest = nullptr;
         // drain the queue, keep only the latest frame
         while (pw_buffer* b = pw->pw_stream_dequeue_buffer(self->stream)) {
@@ -474,15 +517,28 @@ struct PipeWireCapturer::Impl {
         if (!newest) return;
         self->Convert(newest->buffer);
         self->Return(newest);
-        self->UpdateMaxFps();
+        const bool fallingBack = !alreadyFallingBack && self->dmaBufFailure;
+        if (fallingBack)
+            VV_LOGW("pipewire", "DMA-BUF disabled for this capture (%s), back to shared memory", self->dmaBufFailure);
+        self->UpdateFormats(fallingBack);
     }
 
-    // Every buffer goes back with its release point signalled (explicit sync), read or not: the producer reuses a
-    // buffer only after that
+    // Try to signal the release point for every returned buffer, including frames we skipped.
     void Return(pw_buffer* b)
     {
+#ifdef VV_HAVE_PIPEWIRE_SYNC_TIMELINE
         auto sync = FindSyncTimeline(b->buffer);
-        if (sync.meta && egl) egl->SignalRelease(sync.releaseFd, sync.meta->release_point);
+        if (sync.meta && egl) {
+            const auto start = timingEnabled ? webrtc::TimeMicros() : 0;
+            const bool released = egl->SignalRelease(sync.releaseFd, sync.meta->release_point);
+            if (timingEnabled) {
+                ++timing.releaseCalls;
+                timing.releaseFailures += !released;
+                timing.releaseUs += webrtc::TimeMicros() - start;
+            }
+            if (!released && !dmaBufFailure) dmaBufFailure = "release fence failed";
+        }
+#endif
         Pw()->pw_stream_queue_buffer(stream, b);
     }
 
@@ -492,32 +548,32 @@ struct PipeWireCapturer::Impl {
         if (!self->egl || !buffer || !buffer->buffer) return;
         for (uint32_t i = 0; i < buffer->buffer->n_datas; i++) {
             auto& d = buffer->buffer->datas[i];
-            if ((i == 0 && d.type == SPA_DATA_DmaBuf) || d.type == SPA_DATA_SyncObj) self->egl->Forget(static_cast<int>(d.fd));
+            if (i == 0 && d.type == SPA_DATA_DmaBuf) self->egl->Forget(static_cast<int>(d.fd));
+#ifdef VV_HAVE_PIPEWIRE_SYNC_TIMELINE
+            if (d.type == SPA_DATA_SyncObj) self->egl->Forget(static_cast<int>(d.fd));
+#endif
         }
     }
 
-    // Reading a DMA-BUF failed: offer shared memory only from now on
-    void FallBackToSharedMemory()
+    // Offer formats again after returning all dequeued buffers, for a rate change or permanent DMA-BUF fallback.
+    void UpdateFormats(bool fallingBack)
     {
-        dmabufFailed = true;
-        VV_LOGW("pipewire", "DMA-BUF frames cannot be read, back to shared memory");
-        uint8_t buf[1024];
-        spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
-        auto params = BuildFormats(&b, nullptr, maxFps);
-        Pw()->pw_stream_update_params(stream, params.data(), static_cast<uint32_t>(params.size()));
-    }
-
-    // The stream's frame rate changed (Discord set encodingVideoFrameRate): offer the formats again with it
-    void UpdateMaxFps()
-    {
-        int fps = sink->OutputFps();
-        if (fps <= 0 || fps == maxFps) return;
-        VV_LOGI("pipewire", "asking the compositor for at most %d fps (was %d)", fps, maxFps);
-        maxFps = fps;
+        const int fps = sink->OutputFps();
+        const bool rateChanged = fps > 0 && fps != maxFps;
+        if (rateChanged) {
+            VV_LOGI("pipewire", "asking the compositor for at most %d fps (was %d)", fps, maxFps);
+            maxFps = fps;
+        }
+        if (!fallingBack && !rateChanged) return;
         uint8_t buf[8192];
         spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
-        auto params = BuildFormats(&b, dmabufFailed ? nullptr : egl.get(), maxFps);
-        Pw()->pw_stream_update_params(stream, params.data(), static_cast<uint32_t>(params.size()));
+        auto params = BuildFormats(&b, dmaBufFailure ? nullptr : egl.get(), maxFps);
+        if (fallingBack) sharedMemoryDeadlineUs = webrtc::TimeMicros() + 3'000'000;
+        const int result = Pw()->pw_stream_update_params(stream, params.data(), static_cast<uint32_t>(params.size()));
+        if (result < 0) {
+            if (fallingBack) End("could not renegotiate shared-memory capture");
+            else VV_LOGW("pipewire", "frame-rate update failed: %s", spa_strerror(result));
+        }
     }
 
     void CountFrame(spa_buffer* buffer, bool converted, int64_t convertUs)
@@ -558,35 +614,72 @@ struct PipeWireCapturer::Impl {
         auto* header = static_cast<spa_meta_header*>(spa_buffer_find_meta_data(buffer, SPA_META_Header, sizeof(spa_meta_header)));
         if (header && (header->flags & SPA_META_HEADER_FLAG_CORRUPTED)) return;
         if (!d.chunk || (d.chunk->flags & SPA_CHUNK_FLAG_CORRUPTED)) return;
+        if (format.size.width < 2 || format.size.height < 2 ||
+            format.size.width > 16384 || format.size.height > 16384)
+            return;
         int width = static_cast<int>(format.size.width), height = static_cast<int>(format.size.height);
         int64_t t0 = webrtc::TimeMicros();
         if (d.type == SPA_DATA_DmaBuf) {
+            if (dmaBufFailure) return;
             // the planes are the leading DMA-BUF datas (explicit sync would add its sync objects after them)
             std::vector<EglDmaBuf::Plane> planes;
-            for (uint32_t i = 0; i < buffer->n_datas && buffer->datas[i].type == SPA_DATA_DmaBuf; i++)
-                planes.push_back({static_cast<int>(buffer->datas[i].fd), buffer->datas[i].chunk->offset,
-                                  static_cast<uint32_t>(buffer->datas[i].chunk->stride)});
+            for (uint32_t i = 0; i < buffer->n_datas && buffer->datas[i].type == SPA_DATA_DmaBuf; i++) {
+                const auto& plane = buffer->datas[i];
+                if (!plane.chunk || plane.fd < 0 || plane.chunk->stride <= 0) {
+                    dmaBufFailure = "invalid plane descriptor";
+                    return;
+                }
+                planes.push_back({static_cast<int>(plane.fd), plane.chunk->offset,
+                                  static_cast<uint32_t>(plane.chunk->stride)});
+            }
+#ifdef VV_HAVE_PIPEWIRE_SYNC_TIMELINE
             auto sync = FindSyncTimeline(buffer);
             if (sync.meta && !explicitSync) {
                 explicitSync = true;
                 VV_LOGI("pipewire", "explicit sync in use");
             }
             // with explicit sync the frame may still be rendering: wait for the producer's acquire point
-            if (sync.meta && egl && !egl->WaitAcquire(sync.acquireFd, sync.meta->acquire_point)) return;
-            auto i420 = egl && !dmabufFailed ? egl->ReadI420(DrmFormat(format.format), format.modifier, width, height, planes) : nullptr;
-            CountFrame(buffer, i420 != nullptr, webrtc::TimeMicros() - t0);
-            if (i420) {
-                MaybeDump(*i420);
-                Push(i420);
-            } else if (!dmabufFailed) {
-                FallBackToSharedMemory();
+            if (sync.meta && egl) {
+                const auto start = timingEnabled ? webrtc::TimeMicros() : 0;
+                const bool acquired = egl->WaitAcquire(sync.acquireFd, sync.meta->acquire_point);
+                if (timingEnabled) {
+                    ++timing.acquireCalls;
+                    timing.acquireFailures += !acquired;
+                    timing.acquireUs += webrtc::TimeMicros() - start;
+                }
+                if (!acquired) {
+                    // One late frame can be dropped. Repeated failures would otherwise stall indefinitely.
+                    if (++consecutiveAcquireFailures >= 3) dmaBufFailure = "three consecutive acquire fence failures";
+                    return;
+                }
+            }
+#endif
+            consecutiveAcquireFailures = 0;
+            EglDmaBuf::ReadTiming readTiming;
+            auto frame = egl ? egl->ReadFrame(DrmFormat(format.format), format.modifier, width, height, planes,
+                                           sink && sink->HasCudaConsumer(), timingEnabled ? &readTiming : nullptr) : nullptr;
+            CountFrame(buffer, frame != nullptr, webrtc::TimeMicros() - t0);
+            if (frame) {
+                if (timingEnabled) {
+                    ++timing.gpuFrames;
+                    timing.submissionUs += readTiming.submissionUs;
+                    timing.readbackUs += readTiming.readbackUs;
+                    timing.readbackBytes += readTiming.readbackBytes;
+                }
+                MaybeDump(*frame);
+                PushCaptured(frame);
+            } else {
+                dmaBufFailure = "GPU frame read failed";
             }
             return;
         }
-        if (!d.data || d.chunk->size == 0) return;
-        int stride = d.chunk->stride > 0 ? d.chunk->stride : width * 4;
-        if (width <= 0 || height <= 0 || static_cast<size_t>(stride) * height > d.maxsize) return;
-        auto* src = static_cast<const uint8_t*>(d.data) + d.chunk->offset;
+        if (!d.data || d.maxsize == 0 || d.chunk->stride < 0) return;
+        int stride = d.chunk->stride ? d.chunk->stride : width * 4;
+        if (stride < width * 4) return;
+        const size_t offset = d.chunk->offset % d.maxsize;
+        const size_t bytes = static_cast<size_t>(stride) * (height - 1) + width * 4;
+        if (bytes > d.maxsize - offset || bytes > d.chunk->size) return;
+        auto* src = static_cast<const uint8_t*>(d.data) + offset;
         auto i420 = webrtc::I420Buffer::Create(width & ~1, height & ~1);
         int w = i420->width(), h = i420->height();
         bool ok = false;
@@ -602,10 +695,17 @@ struct PipeWireCapturer::Impl {
         default:
             break;
         }
-        CountFrame(buffer, ok, webrtc::TimeMicros() - t0);
+        const auto convertUs = webrtc::TimeMicros() - t0;
+        CountFrame(buffer, ok, convertUs);
         if (!ok) return;
+        sharedMemoryDeadlineUs = 0;
+        if (endedReported) return;
+        if (timingEnabled) {
+            ++timing.cpuFrames;
+            timing.cpuConversionUs += convertUs;
+        }
         MaybeDump(*i420);
-        Push(i420);
+        PushCaptured(i420);
     }
 };
 
@@ -707,7 +807,17 @@ bool PipeWireCapturer::Start()
     m.repeater = std::thread([&m] {
         while (m.running) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            webrtc::scoped_refptr<webrtc::I420Buffer> last;
+            if (m.endedReported) break;
+            auto deadline = m.sharedMemoryDeadlineUs.load();
+            if (deadline) {
+                if (webrtc::TimeMicros() >= deadline &&
+                    m.sharedMemoryDeadlineUs.compare_exchange_strong(deadline, 0)) {
+                    m.End("shared-memory capture did not resume after DMA-BUF failure");
+                    break;
+                }
+                continue;
+            }
+            webrtc::scoped_refptr<webrtc::VideoFrameBuffer> last;
             {
                 std::lock_guard lock(m.lastMutex);
                 if (!m.last || webrtc::TimeMicros() - m.lastPushUs < 500'000) continue;
@@ -774,6 +884,7 @@ PipeWireCapturer::~PipeWireCapturer()
             },
             0, nullptr, 0, true, &m);
     if (m.loop) pw->pw_thread_loop_stop(m.loop);
+    m.LogTiming();
     if (m.node) pw->pw_proxy_destroy(reinterpret_cast<pw_proxy*>(m.node));
     if (m.registry) pw->pw_proxy_destroy(reinterpret_cast<pw_proxy*>(m.registry));
     if (m.stream) {

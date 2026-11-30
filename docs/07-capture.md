@@ -126,6 +126,33 @@ The capture ends (and the stream connection's desktop source ended callback stop
   forever: a frozen stream. `scripts/test.sh` checks it (`--expect-source-end`);
 * the portal session is closed from the system UI.
 
+### GPU-resident screen sharing
+
+The GPU path is available for a desktop stream using H.264 or H.265 with NVENC when the selected EGL device can import the DMA-BUF and share the GL texture with CUDA. Hybrid uses the packed I420 readback described above. In Auto, the engine prefers GPU-resident capture when it can avoid sending raw video through system memory.
+
+After acquiring the PipeWire buffer, EGL imports it as a texture. A shader packs NV12 luma and interleaved chroma into a GL atlas. CUDA copies both planes into its own reference-counted frame before PipeWire can reuse the compositor buffer. WebRTC can crop and scale this frame on the GPU. Downscaling by half averages a 2×2 footprint in each plane. Other ratios use a four-sample approximation. The CUDA frame can reach NVENC directly.
+
+A visible local preview or an explicit snapshot can request I420 from the same frame. That readback is independent of the outgoing encoder input. The hidden local preview pauses until it is visible again.
+
+The capture thread applies a mode change at the next captured frame. If CUDA interop fails, capture continues with I420 and retries CUDA after a short delay. If EGL cannot import the DMA-BUF, the PipeWire shared-memory fallback can supply I420.
+
+#### Outgoing frame paths
+
+```mermaid
+flowchart LR
+    PW[PipeWire DMA-BUF] -->|Wait for producer| EGL[EGL texture]
+    EGL -->|Hybrid| CPU[CPU I420]
+    PW -->|Shared memory fallback| CPU
+    CPU --> Encoder[Selected encoder]
+    EGL -->|Compatible CUDA path| GL[NV12 packed in a GL atlas]
+    GL --> CUDA[Owned CUDA NV12 frame]
+    CUDA -->|Copies complete| Release[Release PipeWire buffer]
+    CUDA --> Scale[GPU crop and scale when needed]
+    Scale --> NVENC[NVENC CUDA input]
+    CUDA -->|Local preview or snapshot| Preview[I420 readback]
+    NVENC -->|CUDA input fails| CPU
+```
+
 ### RGB to I420
 
 `RgbToI420` takes Y from libyuv, but recomputes U and V with rounding. libyuv's `ARGBToI420` truncates the chroma:

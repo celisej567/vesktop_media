@@ -24,6 +24,9 @@
 #include "capture/desktop_capture_win.h"
 #endif
 #include "video/ffmpeg_encoder.h"
+#ifndef _WIN32
+#include "video/cuda_nv12.h"
+#endif
 #include "video/decoder_factory.h"
 #include "video/video_sinks.h"
 
@@ -477,6 +480,11 @@ Napi::Value GetCodecCapabilities(Info info)
     return info.Env().Undefined();
 }
 
+Napi::Value GetVideoPipelineCapabilities(Info info)
+{
+    return FromJson(info.Env(), VideoPipelineCapabilities());
+}
+
 Napi::Value GetCodecSurvey(Info info)
 {
     Later(Arg(info, 0), [](Napi::Env env) { return JsCallback::Args{Napi::String::New(env, "null\n")}; });
@@ -831,7 +839,28 @@ Napi::Value SetImageDataAllocator(Info info)
 
 Napi::Value SetVideoOutputSink(Info info)
 {
-    VideoSinks::Get().SetSink(ToStr(Arg(info, 0)), JsCallback::Create(Arg(info, 1), "videoOutputSink"));
+    VideoSinks::Get().SetSink(ToStr(Arg(info, 0)), JsCallback::Create(Arg(info, 1), "videoOutputSink"),
+                              VideoSinks::Format::Rgba, ToBool(Arg(info, 3), true));
+    return info.Env().Undefined();
+}
+
+Napi::Value SetI420VideoOutputSink(Info info)
+{
+    VideoSinks::Get().SetSink(ToStr(Arg(info, 0)), JsCallback::Create(Arg(info, 1), "i420VideoOutputSink"),
+                              VideoSinks::Format::I420, ToBool(Arg(info, 2), true));
+    return info.Env().Undefined();
+}
+
+Napi::Value SetPlanarVideoOutputSink(Info info)
+{
+    VideoSinks::Get().SetSink(ToStr(Arg(info, 0)), JsCallback::Create(Arg(info, 1), "planarVideoOutputSink"),
+                              VideoSinks::Format::Planar, ToBool(Arg(info, 2), true));
+    return info.Env().Undefined();
+}
+
+Napi::Value SetLocalPreviewVisible(Info info)
+{
+    VideoSinks::Get().SetLocalPreviewVisible(ToBool(Arg(info, 0), true));
     return info.Env().Undefined();
 }
 
@@ -918,6 +947,7 @@ Napi::Object Init(Napi::Env env, Napi::Object exports)
     fn("rankRtcRegions", RankRtcRegions);
     fn("getSupportedBandwidthEstimationExperiments", GetSupportedBandwidthEstimationExperiments);
     fn("getCodecCapabilities", GetCodecCapabilities);
+    fn("getVideoPipelineCapabilities", GetVideoPipelineCapabilities);
     fn("getCodecSurvey", GetCodecSurvey);
     fn("isVaapiEnabled", ReturnFalse);
     fn("isSpatialAudioEnabled", ReturnFalse);
@@ -939,6 +969,15 @@ Napi::Object Init(Napi::Env env, Napi::Object exports)
     fn("setVideoInputDeviceOptions", SetVideoInputDeviceOptions);
     fn("getNativeScreenSharePickedSource", GetNativeScreenSharePickedSource);
     fn("setVideoEncoderPreference", SetVideoEncoderPreference);
+#ifndef _WIN32
+    fn("getCapturePipelineMode", [](Info info) -> Napi::Value {
+        return Napi::String::New(info.Env(), GetCapturePipelineMode());
+    });
+    fn("setCapturePipelineMode", [](Info info) -> Napi::Value {
+        SetCapturePipelineMode(ToStr(Arg(info, 0)));
+        return info.Env().Undefined();
+    });
+#endif
     fn("setVideoEncoderTuning", SetVideoEncoderTuning);
     fn("getVideoEncoders", GetVideoEncoders);
     fn("setNoiseModel", SetNoiseModel);
@@ -984,7 +1023,10 @@ Napi::Object Init(Napi::Env env, Napi::Object exports)
     fn("stopLocalAudioRecording", StopLocalAudioRecording);
 
     // video output: callback sinks (index.js and Vesktop's preload build the direct sinks on top of them)
+    fn("setLocalPreviewVisible", SetLocalPreviewVisible);
     fn("setVideoOutputSink", SetVideoOutputSink);
+    fn("setI420VideoOutputSink", SetI420VideoOutputSink);
+    fn("setPlanarVideoOutputSink", SetPlanarVideoOutputSink);
     fn("signalVideoOutputSinkReady", SignalVideoOutputSinkReady);
     fn("addDirectVideoOutputSink", Stub);
     fn("removeDirectVideoOutputSink", Stub);

@@ -4,8 +4,9 @@ Open reimplementation of Discord's native media engine (`discord_voice.node`) fo
 API, so Discord's web client running in Vesktop can use it as `MediaEngineNative`. It is built as
 `vesktop_media.node` and ships with Vesktop (see [Using it with Vesktop](#using-it-with-vesktop)).
 
-Status: the engine is complete for Linux; Windows 10 (2004+) / 11 has the same features, see
-[docs/11-windows.md](docs/11-windows.md) (built and tested in a VM; not yet tried in a real call).
+The engine runs on Linux and Windows 10 (2004+) / 11. Windows software video and desktop capture were exercised in
+a VM. GPU support varies by codec and device. See [Windows build and capture](docs/11-windows.md) and
+[video receive](docs/06-video-receive.md).
 * **Voice:** transport (all 7 encryption modes), DAVE end-to-end encryption, Opus, the processing chain, VAD, the
   mic test, soundboard / local samples, stats.
 * **Video receive:** VP8, VP9, AV1 (libwebrtc), H.264 and H.265 (FFmpeg), with DAVE.
@@ -29,16 +30,24 @@ sh scripts/test.sh    # fake SFU acceptance tests against build/out
 Windows: `powershell -ExecutionPolicy Bypass -File scripts\build.ps1` and `scripts\test.ps1` (needs Visual Studio 2022
 or its Build Tools, LLVM 22, CMake, Ninja, Git, pnpm, Rust; see [docs/11-windows.md](docs/11-windows.md)).
 
+From a fresh Vesktop checkout, run `pnpm exec install-electron` in the Vesktop root before running these tests.
+For a standalone addon checkout, point the `ELECTRON` environment variable to the Electron executable.
+
 The scripts do not depend on where the project lives or on the user: every path is relative to this directory,
 CMake build directories made elsewhere are started over, and the binaries carry no source paths of the build
 machine (`-ffile-prefix-map`).
 
-**Needs** on Linux (from the system), x86-64 only (the prebuilt libwebrtc is x86-64): clang, cmake, ninja, make, nasm, git,
-curl, pkg-config and pnpm; autoconf, automake and libtool (RNNoise); cargo, Rust 1.70 or newer (DeepFilterNet); the
-development headers of GLib / GIO, PipeWire (`libpipewire-0.3`), PulseAudio (`libpulse`, soundshare), nlohmann-json,
-and the kernel's `linux/videodev2.h` (cameras). Tests also need Node and Electron (see Tests). `build.sh` stops at the
-first missing tool: without cargo or autotools the denoise libraries fail, and so does the whole module build.
-About 2 GB of disk end up in `third_party/` and `build/` after a full build.
+**Linux build dependencies (x86-64)**
+
+Install Node.js and the pnpm version in the Vesktop package manifest. Use a recent Clang that supports the bundled Chromium libc++ headers, a C and C++ toolchain, and current stable Rust. On Debian/Ubuntu the development packages include:
+
+```sh
+sudo apt install build-essential clang cmake ninja-build nasm git curl pkg-config patch meson \
+    autoconf automake libtool libglib2.0-dev libpipewire-0.3-dev libpulse-dev nlohmann-json3-dev \
+    libdrm-dev libegl-dev libgles-dev
+```
+
+Install Rust with Cargo separately if it is missing. CMake locates DRM, EGL and GLES headers via pkg-config and uses `dlopen` for the runtime libraries. PipeWire headers that lack explicit sync support still build, using the capture layouts without explicit sync. The NVIDIA driver and CUDA Toolkit are independent of the build. A compatible driver is needed to use CUDA/NVENC at runtime. The first build needs network access for the downloads below.
 
 **Downloads on the first run** (into `third_party/` and `build/`, both git-ignored):
 * the prebuilt libwebrtc M156 (shiguredo webrtc-build, Linux x64, ~110 MB);
@@ -91,6 +100,40 @@ Every encoder is opened once on a small test picture at start-up and only the on
 to Discord (the `encode` flags of `getCodecCapabilities`): NVENC can be compiled in without a GPU or driver.
 The preference is "auto" (hardware first), "hardware" or "software": `setVideoEncoderPreference`, or the
 environment variable `VESKTOP_MEDIA_ENCODER=hardware|software` for tests.
+
+## Linux screen share capture modes
+
+Select **Vesktop Media** as the voice engine, then open **Screen share capture pipeline** in Vesktop's settings. You can switch during an active stream.
+
+- **Hybrid** supplies I420 in system memory to the selected encoder. Hardware encoding remains available.
+- **GPU-resident** requests CUDA NV12 for compatible PipeWire DMA-BUF capture and H.264 or H.265 NVENC. Captured video can stay on the GPU through scaling and encoding.
+- **Auto** selects the GPU path when the capture device, frame layout and negotiated encoder support it. The engine uses Hybrid when CUDA is unavailable and can retry CUDA after a runtime error.
+
+With no saved mode, Vesktop uses Hybrid unless launched with `VESKTOP_MEDIA_CUDA_CAPTURE=1`. The capture mode and encoder are separate settings. An active local preview or an explicit snapshot can still read pixels into system memory.
+
+The N-API exposes `getCapturePipelineMode()` and `setCapturePipelineMode(mode)` with `hybrid`, `gpu-resident` and `auto`. The getter reports the configured mode. The capture and encoder logs report the path that actually opened.
+
+See [capture and buffer ownership](docs/07-capture.md#gpu-resident-screen-sharing), [encoder switching](docs/05-video-send.md#switching-capture-input-during-a-stream) and [capture diagnostics](docs/09-diagnostics.md#linux-screen-share-capture-modes).
+
+## Incoming H.264 and H.265 on Linux
+
+The decoder defaults to `auto` and can move a demanding stream from software to hardware at a keyframe.
+Set `VESKTOP_MEDIA_DECODER` to `software`, `hardware`, `cuda`, or `vaapi` to override that policy.
+`VESKTOP_MEDIA_DECODER_DEVICE` selects a CUDA device ordinal (for example `0`) or a VA-API render node
+(for example `/dev/dri/renderD128`). A stream continues in software if the selected device is unavailable.
+
+An integration can override the decoder for an incoming RTP video SSRC on a connection:
+
+```js
+connection.setTransportOptions({
+    vesktopVideoDecoderPreferences: {
+        "7100": { backend: "vaapi", device: "/dev/dri/renderD128" }
+    }
+});
+```
+
+This option replaces the previous SSRC map. Passing an empty map restores the global policy. Updating a
+stream's preference recreates its receiver, which waits for a keyframe. Unchanged streams continue receiving.
 
 ## Source layout
 

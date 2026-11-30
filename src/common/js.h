@@ -25,6 +25,7 @@ using Bytes = std::vector<uint8_t>;
 // while a new one already works: "closing" is therefore a state of one environment, not of the process
 struct EnvState {
     std::atomic<bool> closing{false};
+    Napi::FunctionReference videoAllocator; // Only accessed on this environment's JS thread.
 };
 // Once per environment, from the module's Init: notices the end of that environment (see js.cc)
 void JsEnvInit(Napi::Env env);
@@ -41,7 +42,7 @@ public:
     ~JsCallback();
 
     // Thread-safe and non-blocking; `build` runs on the JS thread
-    void Call(ArgsBuilder build);
+    bool Call(ArgsBuilder build);
     void Call() { Call([](Napi::Env) { return Args{}; }); }
 
     JsCallback(const JsCallback&) = delete;
@@ -49,7 +50,7 @@ public:
 
 private:
     explicit JsCallback(Napi::ThreadSafeFunction tsfn, std::string name, std::shared_ptr<EnvState> env)
-        : tsfn_(std::move(tsfn)), name_(std::move(name)), env_(std::move(env)) {}
+        : tsfn_(std::move(tsfn)), env_(std::move(env)), name_(std::move(name)) {}
 
     Napi::ThreadSafeFunction tsfn_;
     std::shared_ptr<EnvState> env_; // the environment of tsfn_: once it closes, Node has closed tsfn_ too

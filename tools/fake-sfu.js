@@ -46,6 +46,13 @@ const VAD_THRESHOLD = Number(opt("--vad") ?? -100);
 const RECV_VIDEO = opt("--recv-video");
 const LOOP_VIDEO = VIDEO && !RECV_VIDEO; // our own video reflected as the remote camera
 const LAYERS = Number(opt("--layers") ?? 1); // simulcast layers of our video
+const REQUIRE_LIVE_LAYERS = args.includes("--require-live-layers");
+if (REQUIRE_LIVE_LAYERS && (!LOOP_VIDEO || LAYERS !== 2))
+    throw new Error("--require-live-layers requires --video and --layers 2 without --recv-video");
+const REQUIRE_CONTINUOUS_VIDEO = args.includes("--require-continuous-video");
+if (REQUIRE_CONTINUOUS_VIDEO && (!LOOP_VIDEO || LAYERS !== 1))
+    throw new Error("--require-continuous-video requires one outgoing video layer");
+const outgoingLayers = new Map();
 // --wants-late: like a real call. No alwaysSendVideo; viewers ask for pixels only 1.5 s after the camera started.
 // The module must report the layer as active meanwhile (the gateway forwards only active streams), but send nothing
 const WANTS_LATE = args.includes("--wants-late");
@@ -54,6 +61,12 @@ const WANTS_LATE = args.includes("--wants-late");
 const JS_INACTIVE = args.includes("--js-inactive");
 // --screen <node>: Go Live (stream connection) from that PipeWire node instead of the portal pick
 const SCREEN_NODE = opt("--screen");
+const SCREEN_1080P = SCREEN_NODE && process.env.VESKTOP_MEDIA_TEST_SCREEN_1080P === "1";
+const RESIZE_SCREEN = process.env.VESKTOP_MEDIA_TEST_RESIZE_SCREEN === "1";
+if (RESIZE_SCREEN && !SCREEN_1080P) throw new Error("Screen resize test requires the 1080p screen mode");
+const screenSizes = [];
+const screenWidth = SCREEN_1080P ? 1920 : 1280;
+const screenHeight = SCREEN_1080P ? 1080 : 720;
 // --expect-source-end: the screen source goes away during the test; setOnDesktopSourceEnded must fire
 const EXPECT_SOURCE_END = args.includes("--expect-source-end");
 // --kill <pid>: that process (the captured window's) is killed 1.5 s after the desktop source was set
@@ -65,6 +78,8 @@ const SWITCH_CAMERA = args.includes("--switch-camera");
 // --switch-codec: Discord's JS changes the video codec during the call (another payload type, the layers come back with
 // `active: false`, see --js-inactive); the recreated stream must send again
 const SWITCH_CODEC = args.includes("--switch-codec");
+const EXPECT_ENCODER_EXHAUSTION = args.includes("--expect-encoder-exhaustion");
+const encoderFallbacks = [];
 let framesAtCodecSwitch = null;
 let cameraSwitchedAt = 0, cameraSwitchedMs = null;
 // --no-destroy: the connection is not destroyed before exiting, so Node's environment teardown (as when the window is
@@ -72,7 +87,12 @@ let cameraSwitchedAt = 0, cameraSwitchedMs = null;
 const NO_DESTROY = args.includes("--no-destroy");
 // --golive-camera: Go Live with a device (setGoLiveDevices) from the fake camera
 const GOLIVE_CAMERA = args.includes("--golive-camera");
-// --video-bitrate <bps>: Vesktop's override (transport option vesktopVideoBitrate) on the Go Live camera
+const SWITCH_CAPTURE_PIPELINE = args.includes("--switch-capture-pipeline");
+const RESIZE_CUDA_CAMERA = args.includes("--resize-cuda-camera");
+if (RESIZE_CUDA_CAMERA && (!GOLIVE_CAMERA || !REQUIRE_CONTINUOUS_VIDEO))
+    throw new Error("--resize-cuda-camera requires --golive-camera and --require-continuous-video");
+const CHECK_PREVIEW_VISIBILITY = args.includes("--check-preview-visibility");
+// --video-bitrate <bps>: Vesktop's override (transport option vesktopVideoBitrate) on Go Live
 const VIDEO_BITRATE = opt("--video-bitrate");
 // --tuning <preset>,<aq>,<bufferMs> (quality,on,1500): setVideoEncoderTuning before the call, and the plain tuning again 1.5 s into the video (a running
 // encoder must reopen with it and go on sending)
@@ -87,8 +107,39 @@ let soundshareOk = true;
 // passes them (--screen screen:0 captures the first screen)
 if (SCREEN_NODE && process.platform !== "win32") process.env.VESKTOP_MEDIA_PIPEWIRE_NODE = SCREEN_NODE;
 const CLIP_DIR = opt("--clip-dir");
+const RECEIVE_FPS = Number(opt("--receive-fps") ?? 15);
+if (![15, 30, 60].includes(RECEIVE_FPS)) throw new Error("Invalid --receive-fps: expected 15, 30 or 60");
+const SECOND_SIZE = opt("--second-size") ?? "640x480";
+if (!/^[1-9]\d{1,3}x[1-9]\d{1,3}$/.test(SECOND_SIZE) || SECOND_SIZE.split("x").some(size => Number(size) % 2)) {
+    throw new Error("Invalid --second-size: expected even width and height");
+}
 // --dump-frame <file>: the last frame out of the video sink as a binary PPM (to look at, e.g. the cursor in a screen)
 const DUMP_FRAME = opt("--dump-frame");
+const PACKED_FORMAT = process.env.VESKTOP_MEDIA_TEST_PACKED_FORMAT;
+const SECOND_PACKED_FORMAT = process.env.VESKTOP_MEDIA_TEST_PACKED_FORMAT_SECOND ?? PACKED_FORMAT;
+const EMIT_PACKED_FRAMES = args.includes("--emit-packed-frames");
+if (EMIT_PACKED_FRAMES && (!process.send || !PACKED_FORMAT || process.env.VESKTOP_MEDIA_SINK_TIMING !== "1"))
+    throw new Error("--emit-packed-frames requires Node IPC, an expected packed format and sink timing");
+const sampleClock = () => performance.timeOrigin + performance.now();
+const videoSentAt = new Map();
+const RESIZE_RECEIVE = args.includes("--resize-receive");
+const WATCH_RESOURCES = args.includes("--watch-resources");
+const HOLD_SINK_CREDIT = args.includes("--hold-sink-credit");
+const VERIFY_RED = args.includes("--verify-red");
+const DECODER_PREFERENCES = process.env.VESKTOP_MEDIA_TEST_DECODER_PREFERENCES;
+const SWITCH_DECODER_PREFERENCES = process.env.VESKTOP_MEDIA_TEST_SWITCH_DECODER_PREFERENCES;
+let secondFramesAtDecoderSwitch = null;
+
+const receiveResources = [];
+function sampleResources() {
+    const cpu = process.cpuUsage();
+    return {
+        atMs: performance.now(),
+        cpuUs: cpu.user + cpu.system,
+        rss: process.memoryUsage.rss(),
+        descriptors: fs.readdirSync("/proc/self/fd").length
+    };
+}
 // DAVE epoch 1 + transition 0 without an MLS group: DAVE turns off, which once deadlocked the JS thread
 const DAVE_RESET = args.includes("--dave-reset");
 // --late-join: the clip has a single key frame and streaming starts after it, as if we joined mid-stream;
@@ -101,6 +152,8 @@ const KEY = Buffer.alloc(32, 7);
 const SELF_SSRC = 4321;
 const REMOTE_SSRC = 9999;
 const REMOTE_VIDEO_SSRC = 7000;
+const SECOND_VIDEO_SSRC = 7100;
+const MULTI_RECEIVE = RECV_VIDEO && args.includes("--multi-receive");
 const VIDEO_PT = 101;
 
 const t0 = Date.now();
@@ -148,16 +201,20 @@ function encrypt(header, plain) {
 
 const { execFileSync } = require("child_process");
 
-// Encoded frames of a 2 s 320x240 test pattern at 15 fps
-function encodeClip(codec) {
-    const gop = LATE_JOIN ? "1000" : "15";
-    const out = path.join(CLIP_DIR ?? workDir, `clip-g${gop}.` + codec.toLowerCase());
+// Encoded frames of a 2 s test pattern.
+function encodeClip(codec, large = false) {
+    const gop = LATE_JOIN ? "1000" : String(RECEIVE_FPS);
+    const rateSuffix = RECEIVE_FPS === 15 ? "" : `-${RECEIVE_FPS}fps`;
+    const high10 = process.env.VESKTOP_MEDIA_TEST_HIGH10 === "1";
+    const out = path.join(CLIP_DIR ?? workDir, `clip-g${gop}${rateSuffix}${high10 ? "-10bit" : ""}${large ? "-" + SECOND_SIZE : ""}${VERIFY_RED ? "-red" : ""}.` + codec.toLowerCase());
     const enc = {
         VP8: ["-c:v", "libvpx", "-deadline", "realtime", "-g", gop, "-b:v", "300k", "-f", "ivf"],
-        H264: ["-c:v", "libx264", "-profile:v", "baseline", "-tune", "zerolatency", "-g", gop, "-x264-params", "aud=1", "-f", "h264"],
+        H264: ["-c:v", "libx264", "-profile:v", high10 ? "high10" : "baseline", "-tune", "zerolatency", "-g", gop, "-x264-params", "aud=1", "-f", "h264"],
         H265: ["-c:v", "libx265", "-tune", "zerolatency", "-g", gop, "-x265-params", "aud=1:repeat-headers=1:log-level=error", "-f", "hevc"]
     }[codec];
-    if (!fs.existsSync(out)) execFileSync("ffmpeg", ["-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=15", "-t", "2", "-pix_fmt", "yuv420p", ...enc, "-y", out]);
+    const dimensions = large ? SECOND_SIZE : "320x240";
+    const source = VERIFY_RED ? `color=c=red:size=${dimensions}:rate=${RECEIVE_FPS}` : `testsrc=size=${dimensions}:rate=${RECEIVE_FPS}`;
+    if (!fs.existsSync(out)) execFileSync("ffmpeg", ["-loglevel", "error", "-f", "lavfi", "-i", source, "-t", "2", "-pix_fmt", high10 ? "yuv420p10le" : "yuv420p", ...enc, "-y", out]);
     const data = fs.readFileSync(out);
     const frames = [];
     if (codec === "VP8") {
@@ -218,10 +275,12 @@ function packetize(codec, frame) {
     return out;
 }
 
-let videoSeq = 0;
-function startRemoteVideo(port, address) {
-    const frames = encodeClip(RECV_VIDEO);
-    log(`streaming ${frames.length} ${RECV_VIDEO} frames as 222 (ssrc ${REMOTE_VIDEO_SSRC})`);
+function startRemoteVideo(port, address, ssrc, large = false) {
+    const frames = encodeClip(RECV_VIDEO, large);
+    const larger = RESIZE_RECEIVE && !large ? encodeClip(RECV_VIDEO, true) : null;
+    log(`streaming ${frames.length} ${RECV_VIDEO} frames (ssrc ${ssrc})`);
+    const jitterKeyframe = large && process.env.VESKTOP_MEDIA_TEST_JITTER_KEYFRAME === "1";
+    let videoSeq = 0;
     let i = 0;
     const timer = setInterval(() => {
         if (LATE_JOIN) {
@@ -232,23 +291,35 @@ function startRemoteVideo(port, address) {
                 i = Math.ceil(i / frames.length) * frames.length;
             }
         }
-        const frame = frames[i++ % frames.length];
-        const ts = (i * 6000) >>> 0; // 90 kHz / 15 fps
+        // New SPS/PPS/VPS arrive on an IDR, with the same RTP clock and SSRC.
+        const clip = larger && Math.floor(i / frames.length) % 2 === 1 ? larger : frames;
+        const frame = clip[i++ % frames.length];
+        const interval = 90000 / RECEIVE_FPS;
+        // Shorten one timestamp interval at a keyframe without changing the send cadence.
+        const jitter = jitterKeyframe && i === frames.length + 1 ? interval / 2 : 0;
+        const ts = (i * interval - jitter) >>> 0;
+        if (jitter) log("shortened keyframe RTP interval:", interval - jitter);
         const payloads = packetize(RECV_VIDEO, frame);
+        if (EMIT_PACKED_FRAMES && !large) videoSentAt.set(ts, sampleClock());
         payloads.forEach((payload, n) => {
             const header = Buffer.alloc(12);
             header[0] = 0x80;
             header[1] = VIDEO_PT | (n === payloads.length - 1 ? 0x80 : 0);
             header.writeUInt16BE(videoSeq++ & 0xffff, 2);
             header.writeUInt32BE(ts, 4);
-            header.writeUInt32BE(REMOTE_VIDEO_SSRC, 8);
+            header.writeUInt32BE(ssrc, 8);
             sock.send(encrypt(header, payload), port, address);
         });
-    }, 1000 / 15);
+    }, 1000 / RECEIVE_FPS);
     timer.unref();
+    if (WATCH_RESOURCES && ssrc === REMOTE_VIDEO_SSRC) {
+        const watch = setInterval(() => receiveResources.push(sampleResources()), 2000);
+        watch.unref();
+    }
 }
 
 const video = { callbacks: [], firstFrame: null, frames: 0, size: null, nonBlack: false };
+const secondVideo = { firstFrame: null, frames: 0, size: null, nonBlack: false };
 
 const sock = dgram.createSocket("udp4");
 sock.on("message", (msg, from) => {
@@ -326,7 +397,34 @@ sock.on("message", (msg, from) => {
 
     if (RECV_VIDEO && !videoStarted && payloadType === 120) {
         videoStarted = true;
-        startRemoteVideo(from.port, from.address);
+        startRemoteVideo(from.port, from.address, REMOTE_VIDEO_SSRC);
+        if (MULTI_RECEIVE) startRemoteVideo(from.port, from.address, SECOND_VIDEO_SSRC, true);
+    }
+
+    if ((REQUIRE_LIVE_LAYERS || REQUIRE_CONTINUOUS_VIDEO) && payloadType === VIDEO_PT) {
+        const ssrc = msg.readUInt32BE(8);
+        if (ssrc === SELF_SSRC + 1 || ssrc === SELF_SSRC + 3) {
+            const now = performance.now();
+            const layer = outgoingLayers.get(ssrc) ?? { packets: 0, wireBytes: 0, markers: 0, firstMs: now };
+            layer.lastMs = now;
+            layer.packets++;
+            layer.wireBytes += msg.length;
+            if (pt & 0x80) {
+                if (REQUIRE_CONTINUOUS_VIDEO || SWITCH_CAPTURE_PIPELINE) {
+                    layer.maxMarkerGapMs = layer.lastMarkerMs
+                        ? Math.max(layer.maxMarkerGapMs, now - layer.lastMarkerMs) : 0;
+                    layer.lastMarkerMs = now;
+                }
+                if (SWITCH_CAPTURE_PIPELINE) {
+                    const timestamp = msg.readUInt32BE(4);
+                    if (layer.lastTimestamp !== undefined && ((timestamp - layer.lastTimestamp) | 0) <= 0)
+                        layer.backwardsTimestamps = (layer.backwardsTimestamps ?? 0) + 1;
+                    layer.lastTimestamp = timestamp;
+                }
+                layer.markers++;
+            }
+            outgoingLayers.set(ssrc, layer);
+        }
     }
 
     // our own video (media, not RTX) back as 222's camera
@@ -361,6 +459,14 @@ sock.bind(0, "127.0.0.1", () => {
         useFakeAudioCapture: !args.includes("--real-audio"), // --real-audio: the real microphone
         useFakeVideoCapture: true
     });
+    let allocations = 0;
+    const verifyAllocator = VERIFY_RED && !PACKED_FORMAT && process.env.VESKTOP_MEDIA_TEST_I420 !== "1";
+    if (verifyAllocator) {
+        voice.setImageDataAllocator((width, height) => {
+            allocations++;
+            return { width, height, data: new Uint8ClampedArray(4 * width * height) };
+        });
+    }
     if (TUNING) {
         const [preset, aq, bufferMs] = TUNING.split(",");
         voice.setVideoEncoderTuning({ preset, aq, bufferMs: Number(bufferMs) });
@@ -374,7 +480,7 @@ sock.bind(0, "127.0.0.1", () => {
     if (VIDEO)
         streamParameters.push({
             type: "video", rid: "100", ssrc: SELF_SSRC + 1, rtxSsrc: SELF_SSRC + 2, quality: 100, active: !JS_INACTIVE,
-            maxBitrate: 2500000, maxFrameRate: 30, maxResolution: { type: "fixed", width: 1280, height: 720 }
+            maxBitrate: 2500000, maxFrameRate: 30, maxResolution: { type: "fixed", width: screenWidth, height: screenHeight }
         });
     if (VIDEO && LAYERS > 1)
         streamParameters.push({
@@ -405,20 +511,78 @@ sock.bind(0, "127.0.0.1", () => {
                         log("camera switched: own video is now", streamId, "after", cameraSwitchedMs, "ms");
                     }
                     if (userId === "111" && ssrc && selfVideoActive === null) selfVideoActive = a[3]?.every(l => l.active);
-                    if (userId !== "222" || !ssrc || !streamId || !(RECV_VIDEO || LOOP_VIDEO)) return;
-                    voice.setVideoOutputSink(streamId, image => {
-                        video.frames++;
-                        if (DUMP_FRAME) video.last = { width: image.width, height: image.height, data: Buffer.from(image.data) };
-                        video.size = `${image.width}x${image.height}`;
+                    const output = userId === "222" ? video : MULTI_RECEIVE && userId === "333" ? secondVideo : null;
+                    if (!output || !ssrc || !streamId || !(RECV_VIDEO || LOOP_VIDEO)) return;
+                    const packedFormat = output === video ? PACKED_FORMAT : SECOND_PACKED_FORMAT;
+                    const planar = packedFormat || process.env.VESKTOP_MEDIA_TEST_I420 === "1";
+                    const setSink = packedFormat ? voice.setPlanarVideoOutputSink :
+                        planar ? voice.setI420VideoOutputSink : voice.setVideoOutputSink;
+                    const releaseCredit = () => {
+                        if (HOLD_SINK_CREDIT && output === video && output.frames === 1)
+                            setTimeout(() => voice.signalVideoOutputSinkReady(streamId), 700);
+                        else voice.signalVideoOutputSinkReady(streamId);
+                    };
+                    setSink(streamId, image => {
+                        const receivedAt = EMIT_PACKED_FRAMES ? sampleClock() : 0;
+                        output.frames++;
+                        if (DUMP_FRAME && output === video) video.last = { width: image.width, height: image.height, data: Buffer.from(image.data) };
+                        output.size = `${image.width}x${image.height}`;
+                        if (RESIZE_SCREEN && output === video) {
+                            if (screenSizes.at(-1)?.size !== output.size) screenSizes.push({ size: output.size, frames: 0 });
+                            screenSizes.at(-1).frames++;
+                        }
+                        if (planar) {
+                            const ySize = image.width * image.height;
+                            const chromaSize = Math.ceil(image.width / 2) * Math.ceil(image.height / 2);
+                            if (image.data.length !== ySize + 2 * chromaSize || !Number.isSafeInteger(image.timestamp))
+                                throw new Error("Invalid packed YUV frame");
+                            if (packedFormat) {
+                                if (!packedFormat.split(",").includes(image.format))
+                                    throw new Error(`Expected ${packedFormat}, got ${image.format}`);
+                                output.formats ??= {};
+                                output.formats[image.format] = (output.formats[image.format] ?? 0) + 1;
+                                output.layouts ??= {};
+                                const layout = `${output.size}/${image.format}`;
+                                output.layouts[layout] = (output.layouts[layout] ?? 0) + 1;
+                                output.packedFrames = (output.packedFrames ?? 0) + 1;
+                            }
+                            if (VERIFY_RED) {
+                                const uv = image.format === "NV12";
+                                const y = image.data[Math.floor(image.height / 2) * image.width + Math.floor(image.width / 2)];
+                                const u = image.data[ySize], v = image.data[ySize + (uv ? 1 : chromaSize)];
+                                if (Math.abs(y - 81) > 5 || Math.abs(u - 90) > 5 || Math.abs(v - 240) > 5)
+                                    throw new Error(`Unexpected red YUV sample: ${y},${u},${v}`);
+                                output.redFrames = (output.redFrames ?? 0) + 1;
+                                output.nonBlack = true;
+                            } else output.nonBlack ||= image.data.subarray(0, ySize).some(y => y > 100);
+                            if (EMIT_PACKED_FRAMES && output === video) {
+                                const sentAt = videoSentAt.get(image.rtpTimestamp);
+                                videoSentAt.delete(image.rtpTimestamp);
+                                const data = Buffer.from(image.data).toString("base64");
+                                process.send({ ...image, data, sentAt, receivedAt, ipcSentAt: sampleClock() });
+                            }
+                            releaseCredit();
+                            return;
+                        }
+                        if (VERIFY_RED) {
+                            const center = 4 * (Math.floor(image.height / 2) * image.width + Math.floor(image.width / 2));
+                            if (image.data[center] < 225 || image.data[center + 1] > 20 || image.data[center + 2] > 20 ||
+                                image.data[center + 3] !== 255)
+                                throw new Error("Unexpected red RGBA sample");
+                            output.redFrames = (output.redFrames ?? 0) + 1;
+                        }
                         // the test pattern is colourful: some pixel must be far from black
-                        for (let p = 0; p < image.data.length && !video.nonBlack; p += 4 * 97)
-                            if (image.data[p] + image.data[p + 1] + image.data[p + 2] > 200) video.nonBlack = true;
-                        voice.signalVideoOutputSinkReady(streamId);
+                        for (let p = 0; p < image.data.length && !output.nonBlack; p += 4 * 97)
+                            if (image.data[p] + image.data[p + 1] + image.data[p + 2] > 200) output.nonBlack = true;
+                        releaseCredit();
                     }, true);
                 });
+                if (EXPECT_ENCODER_EXHAUSTION)
+                    conn.setOnVideoEncoderFallbackCallback(codec => encoderFallbacks.push(codec));
                 conn.setOnFirstFrameCallback?.((...a) => {
                     log("first frame callback", JSON.stringify(a));
-                    video.firstFrame = a;
+                    if (a[0] === "333") secondVideo.firstFrame = a;
+                    else video.firstFrame = a;
                 });
                 conn.setTransportOptions({
                     selfMute: false,
@@ -430,19 +594,31 @@ sock.bind(0, "127.0.0.1", () => {
                 });
                 conn.setSelfMute(false);
                 const remoteVideo = RECV_VIDEO || LOOP_VIDEO ? [REMOTE_VIDEO_SSRC] : [];
-                conn.mergeUsers([{
+                const users = [{
                     id: "222", ssrc: REMOTE_SSRC, videoSsrc: remoteVideo[0] ?? 0, videoSsrcs: remoteVideo,
                     rtxSsrc: remoteVideo.length ? REMOTE_VIDEO_SSRC + 1 : 0, mute: false, volume: 1
-                }]);
+                }];
+                if (MULTI_RECEIVE) users.push({
+                    id: "333", ssrc: REMOTE_SSRC + 1, videoSsrc: SECOND_VIDEO_SSRC, videoSsrcs: [SECOND_VIDEO_SSRC],
+                    rtxSsrc: SECOND_VIDEO_SSRC + 1, mute: false, volume: 1
+                });
+                conn.mergeUsers(users);
                 conn.setTransportOptions({
                     audioEncoder: { type: 120, name: "opus", freq: 48000, pacsize: 960, channels: 1, rate: 64000 },
                     audioDecoders: [{ type: 120, name: "opus", freq: 48000, channels: 2, params: { stereo: "1" } }],
                     videoEncoder: VIDEO
                         ? { name: VIDEO, type: 101, rtxType: 102, params: VIDEO === "H264" ? { "level-asymmetry-allowed": "1", "packetization-mode": "1", "profile-level-id": "4d0033" } : {} }
                         : { name: "", type: 0, rtxType: 0, params: {} },
+                    ...(DECODER_PREFERENCES && { vesktopVideoDecoderPreferences: JSON.parse(DECODER_PREFERENCES) }),
                     videoDecoders: VIDEO || RECV_VIDEO ? [{ name: VIDEO || RECV_VIDEO, type: VIDEO_PT, rtxType: VIDEO_PT + 1, params: {} }] : []
                 });
                 conn.setTransportOptions({ encryptionSettings: { mode: MODE, secretKey: [...KEY] } });
+                if (SWITCH_DECODER_PREFERENCES) {
+                    setTimeout(() => {
+                        secondFramesAtDecoderSwitch = secondVideo.frames;
+                        conn.setTransportOptions({ vesktopVideoDecoderPreferences: JSON.parse(SWITCH_DECODER_PREFERENCES) });
+                    }, 2000);
+                }
 
                 if (DAVE_RESET) {
                     conn.setSecureFramesStateUpdateCallback?.(state => log("secure frames state", JSON.stringify(state)));
@@ -451,6 +627,33 @@ sock.bind(0, "127.0.0.1", () => {
                     log("dave reset done, JS thread alive");
                 }
 
+                const previewCounts = { before: 0, hidden: 0, snapshot: 0, restored: 0 };
+                if (CHECK_PREVIEW_VISIBILITY) {
+                    const streamId = String(SELF_SSRC + 1);
+                    let phase = "before";
+                    function registerPreview() {
+                        voice.setI420VideoOutputSink(streamId, () => {
+                            if (phase) ++previewCounts[phase];
+                            voice.signalVideoOutputSinkReady(streamId);
+                        }, false);
+                    }
+                    registerPreview();
+                    setTimeout(() => {
+                        phase = null; // allow a frame queued just before hiding to finish
+                        voice.setLocalPreviewVisible(false);
+                    }, 1500);
+                    setTimeout(() => { phase = "hidden"; }, 1750);
+                    setTimeout(() => {
+                        voice.setI420VideoOutputSink(streamId, () => {
+                            ++previewCounts.snapshot;
+                            registerPreview();
+                        }, true);
+                    }, 2800);
+                    setTimeout(() => {
+                        phase = "restored";
+                        voice.setLocalPreviewVisible(true);
+                    }, 3400);
+                }
                 if (VIDEO && GOLIVE_CAMERA) {
                     conn.setGoLiveDevices({ videoInputDeviceId: "Strobe Video Source", audioInputDeviceId: SOUNDSHARE_PID ? "" : "default" });
                     if (SOUNDSHARE_PID) {
@@ -464,7 +667,19 @@ sock.bind(0, "127.0.0.1", () => {
                         encodingVideoDegradationPreference: 1, remoteSinkWantsPixelCount: 921600, remoteSinkWantsMaxFramerate: 30
                     });
                     if (VIDEO_BITRATE) conn.setTransportOptions({ vesktopVideoBitrate: Number(VIDEO_BITRATE) });
+                    if (SWITCH_CAPTURE_PIPELINE) voice.setCapturePipelineMode("gpu-resident");
                     conn.setVideoBroadcast(true);
+                    if (SWITCH_CAPTURE_PIPELINE) {
+                        setTimeout(() => voice.setCapturePipelineMode("hybrid"), 1600);
+                        setTimeout(() => voice.setCapturePipelineMode("auto"), 3200);
+                    }
+                    if (RESIZE_CUDA_CAMERA) {
+                        const resize = (width, height) => conn.setTransportOptions({
+                            encodingVideoWidth: width, encodingVideoHeight: height, remoteSinkWantsPixelCount: width * height
+                        });
+                        setTimeout(() => resize(640, 360), 1600);
+                        setTimeout(() => resize(1280, 720), 3200);
+                    }
                 } else if (VIDEO && SCREEN_NODE) {
                     if (KILL_PID) setTimeout(() => process.kill(KILL_PID), 1500);
                     if (process.platform === "win32") {
@@ -476,12 +691,19 @@ sock.bind(0, "127.0.0.1", () => {
                     conn.setOnDesktopSourceEnded?.((...a) => { sourceEnded = true; log("desktop source ended", JSON.stringify(a)); });
                     // what Discord sends for the "Source" resolution: no size, remoteSinkWantsPixelCount 0, no
                     // alwaysSendVideo. The encoder must still run
+                    const capped = process.env.VESKTOP_MEDIA_TEST_SCREEN_720P === "1";
                     conn.setTransportOptions({
-                        encodingVideoWidth: 0, encodingVideoHeight: 0, encodingVideoFrameRate: 30,
+                        encodingVideoWidth: capped || SCREEN_1080P ? screenWidth : 0,
+                        encodingVideoHeight: capped || SCREEN_1080P ? screenHeight : 0, encodingVideoFrameRate: 30,
                         encodingVideoBitRate: 2500000, encodingVideoMinBitRate: 500000, encodingVideoMaxBitRate: 3500000,
                         encodingVideoDegradationPreference: 1, remoteSinkWantsPixelCount: 0, remoteSinkWantsMaxFramerate: 30
                     });
+                    if (VIDEO_BITRATE) conn.setTransportOptions({ vesktopVideoBitrate: Number(VIDEO_BITRATE) });
                     conn.setVideoBroadcast(true);
+                    if (RESIZE_SCREEN) {
+                        setTimeout(() => conn.setTransportOptions({ encodingVideoWidth: 1280, encodingVideoHeight: 720 }), 3000);
+                        setTimeout(() => conn.setTransportOptions({ encodingVideoWidth: 1920, encodingVideoHeight: 1080 }), 6000);
+                    }
                 } else if (VIDEO)
                     voice.getVideoInputDevices(devices => {
                         log("video devices", JSON.stringify(devices));
@@ -550,10 +772,67 @@ sock.bind(0, "127.0.0.1", () => {
                             // a screen or window keeps its size and aspect ratio, scaled down into 1280x720 when larger
                             const fitted = sz => {
                                 const [w, h] = (sz ?? "0x0").split("x").map(Number);
-                                return w > 0 && h > 0 && w <= 1280 && h <= 720;
+                                return w > 0 && h > 0 && w <= screenWidth && h <= screenHeight;
                             };
-                            const sizeOk = SCREEN_NODE ? fitted(video.size) : video.size === size;
+                            if (PACKED_FORMAT) {
+                                log("packed video:", PACKED_FORMAT, video.packedFrames ?? 0);
+                                videoOk = videoOk && video.packedFrames >= 10 &&
+                                    PACKED_FORMAT.split(",").every(format => video.formats?.[format] >= 5);
+                                log("packed layouts:", JSON.stringify(video.layouts));
+                            }
+                            if (VERIFY_RED) {
+                                log("verified red frames:", video.redFrames ?? 0);
+                                videoOk = videoOk && video.redFrames === video.frames && video.redFrames >= 10;
+                                if (verifyAllocator) videoOk = videoOk && allocations >= video.redFrames;
+                            }
+                            const sizeOk = RESIZE_RECEIVE ?
+                                Object.entries(video.layouts ?? {}).some(([layout, count]) => layout.startsWith("320x240/") && count >= 10) &&
+                                Object.entries(video.layouts ?? {}).some(([layout, count]) => layout.startsWith(SECOND_SIZE + "/") && count >= 10) :
+                                SCREEN_NODE ? fitted(video.size) : video.size === size;
                             videoOk = videoOk && video.frames >= 10 && sizeOk && video.nonBlack && video.firstFrame != null && v?.framesDecoded > 0;
+                            const byteCountFormat = process.env.VESKTOP_MEDIA_TEST_SINK_BYTE_COUNTS;
+                            if (byteCountFormat) {
+                                const timing = v?.vesktopVideoSinkTiming;
+                                const rgba = byteCountFormat === "RGBA";
+                                const bytesPerFrame = 320 * 240 * (rgba ? 4 : 1.5);
+                                log("sink byte counts:", JSON.stringify(timing));
+                                videoOk = videoOk && timing?.samples >= 10 &&
+                                    timing.jsPayloadBytes === timing.samples * bytesPerFrame &&
+                                    timing.intermediateRgbaBytes === (rgba ? timing.jsPayloadBytes : 0);
+                            }
+                            if (RESIZE_SCREEN) {
+                                log("screen size sequence:", JSON.stringify(screenSizes));
+                                const expected = ["1920x1080", "1280x720", "1920x1080"];
+                                videoOk = videoOk && screenSizes.length === expected.length &&
+                                    screenSizes.every((stage, index) => stage.size === expected[index] && stage.frames >= 10);
+                            }
+                            if (MULTI_RECEIVE) {
+                                if (SWITCH_DECODER_PREFERENCES) {
+                                    const after = secondVideo.frames - secondFramesAtDecoderSwitch;
+                                    log("decoder preference switch:", JSON.stringify({ before: secondFramesAtDecoderSwitch, after }));
+                                    videoOk = videoOk && secondFramesAtDecoderSwitch >= 10 && after >= 10;
+                                }
+                                const second = s.inbound?.find(u => u.id === "333")?.videos?.[0];
+                                log("second video sink:", JSON.stringify({ ...secondVideo, decoder: second?.decoderImplementationName }));
+                                videoOk = videoOk && secondVideo.frames >= 10 && secondVideo.size === SECOND_SIZE &&
+                                    secondVideo.nonBlack && secondVideo.firstFrame != null && second?.framesDecoded > 0;
+                                const firstDrops = v?.vesktopVideoSinkDrops;
+                                const secondDrops = second?.vesktopVideoSinkDrops;
+                                if (HOLD_SINK_CREDIT || WATCH_RESOURCES)
+                                    log("sink drops:", JSON.stringify({ first: firstDrops, second: secondDrops }));
+                                if (process.env.VESKTOP_MEDIA_SINK_TIMING === "1") {
+                                    const timings = [v?.vesktopVideoSinkTiming, second?.vesktopVideoSinkTiming];
+                                    log("sink timing:", JSON.stringify(timings));
+                                    if (HOLD_SINK_CREDIT)
+                                        videoOk = videoOk && timings.every(t => t?.samples >= 10 &&
+                                            t.totalMicroseconds >= t.maxMicroseconds && t.maxMicroseconds > 0);
+                                }
+                                if (HOLD_SINK_CREDIT) {
+                                    videoOk = videoOk && firstDrops?.backpressure >= 5 &&
+                                        firstDrops.backpressure > secondDrops?.backpressure &&
+                                        firstDrops.preparationFailed === 0 && secondDrops.preparationFailed === 0;
+                                }
+                            }
                             if (WANTS_LATE) {
                                 log("late wants:", JSON.stringify({ selfVideoActive, videoPacketsBeforeWants: wantsAt, total: counts.rtp[VIDEO_PT] }));
                                 videoOk = videoOk && selfVideoActive === true && wantsAt === 0;
@@ -562,7 +841,39 @@ sock.bind(0, "127.0.0.1", () => {
                                 const out = s.outbound?.videos?.[0];
                                 log("outbound video:", out ? JSON.stringify({ ssrc: out.ssrc, codec: out.codecName, encoder: out.encoderImplementationName, framesEncoded: out.framesEncoded, mediaBitrate: out.mediaBitrate, substreams: out.substreams?.length }) : "none");
                                 videoOk = videoOk && out?.framesEncoded > 0;
+                                if (REQUIRE_CONTINUOUS_VIDEO) {
+                                    const layer = outgoingLayers.get(SELF_SSRC + 1);
+                                    log("outbound continuity:", JSON.stringify(layer ?? null));
+                                    videoOk = videoOk && layer?.markers >= 20 &&
+                                        layer.maxMarkerGapMs < 1000 && performance.now() - layer.lastMarkerMs < 1000;
+                                }
+                                if (REQUIRE_LIVE_LAYERS) {
+                                    const layers = [SELF_SSRC + 1, SELF_SSRC + 3].map(ssrc => {
+                                        const stat = out?.substreams?.find(sub => sub.ssrc === ssrc && !sub.isRTX);
+                                        return {
+                                            ssrc, ...outgoingLayers.get(ssrc), width: stat?.width, height: stat?.height,
+                                            ...(SWITCH_CAPTURE_PIPELINE ? { keyFrames: stat?.frameCounts?.keyFrames } : {})
+                                        };
+                                    });
+                                    log("outbound layers:", JSON.stringify(layers));
+                                    videoOk = videoOk && layers.every((layer, index) =>
+                                        layer.markers >= 10 && layer.packets >= layer.markers &&
+                                        layer.width === (index ? 640 : 1280) && layer.height === (index ? 360 : 720) &&
+                                        (!SWITCH_CAPTURE_PIPELINE ||
+                                            (layer.maxMarkerGapMs < 1000 && !layer.backwardsTimestamps && layer.keyFrames >= 3)));
+                                    videoOk = videoOk && Math.min(...layers.map(layer => layer.lastMs)) -
+                                        Math.max(...layers.map(layer => layer.firstMs)) >= 100;
+                                }
                             }
+                        }
+                        if (CHECK_PREVIEW_VISIBILITY) {
+                            log("preview visibility:", JSON.stringify(previewCounts));
+                            videoOk = videoOk && previewCounts.before > 0 && previewCounts.hidden === 0 &&
+                                previewCounts.snapshot === 1 && previewCounts.restored > 0;
+                        }
+                        if (EXPECT_ENCODER_EXHAUSTION) {
+                            log("encoder fallback callbacks:", JSON.stringify(encoderFallbacks));
+                            videoOk = videoOk && encoderFallbacks.length === 1 && encoderFallbacks[0] === VIDEO;
                         }
                         if (SWITCH_CODEC) {
                             const after = framesAtCodecSwitch === null ? 0 : video.frames - framesAtCodecSwitch;
@@ -578,12 +889,55 @@ sock.bind(0, "127.0.0.1", () => {
                             log("camera switch:", cameraSwitchedMs === null ? "not sent" : `${cameraSwitchedMs} ms`);
                             videoOk = videoOk && cameraSwitchedMs !== null && cameraSwitchedMs < 1500;
                         }
+                        if (WATCH_RESOURCES) {
+                            receiveResources.push(sampleResources());
+                            log("resource samples:", JSON.stringify(receiveResources));
+                        }
+                        const expectDmaBuf = process.env.VESKTOP_MEDIA_TEST_DMA_BUF;
+                        const expectReadback = process.env.VESKTOP_MEDIA_TEST_READBACK;
+                        if (expectReadback) {
+                            const backends = voice.getVideoPipelineCapabilities().decoderBackends.filter(b => b.codec === RECV_VIDEO);
+                            log("decoder capability observations:", JSON.stringify(backends));
+                            const profile = process.env.VESKTOP_MEDIA_TEST_PROFILE;
+                            const bitDepth = expectReadback === "nv12" ? 8 : 10;
+                            const sizes = RESIZE_RECEIVE ? ["320x240", SECOND_SIZE] : ["320x240"];
+                            videoOk = videoOk && backends.length > 0 && (expectReadback === "none" ?
+                                backends.every(b => b.sessionsWithFrame === 0 && b.observedReadbackFormats.length === 0 && b.observedModes?.length === 0) :
+                                backends.some(b => b.sessionsWithFrame > 0 && b.observedReadbackFormats.includes(expectReadback) &&
+                                    (!profile || sizes.every(size => b.observedModes?.some(mode =>
+                                        mode.profileId === Number(profile) && `${mode.width}x${mode.height}` === size &&
+                                        mode.pixelFormat === expectReadback && mode.bitDepth === bitDepth)))));
+                        }
+                        if (expectDmaBuf) {
+                            const caps = voice.getVideoPipelineCapabilities();
+                            const backend = caps.decoderBackends.find(b => b.backend === expectDmaBuf && b.codec === RECV_VIDEO);
+                            log("DMA-BUF export probe:", JSON.stringify(backend));
+                            videoOk = videoOk && backend?.dmaBufExportProbes > 0 && backend?.dmaBufExports > 0;
+                        }
+                        if (SCREEN_NODE && process.env.VESKTOP_MEDIA_TEST_EGL_DECLARATIONS === "1") {
+                            const modes = voice.getVideoPipelineCapabilities().eglCaptureModes;
+                            log("EGL capture modes:", JSON.stringify(modes));
+                            videoOk = videoOk && modes.some(mode =>
+                                mode.fourcc === 0x34325258 && /^0x[0-9a-f]{16}$/.test(mode.modifier) &&
+                                typeof mode.externalOnly === "boolean" && !mode.frameRead);
+                        }
+                        const expectedEncoder = process.env.VESKTOP_MEDIA_TEST_ENCODER_MODES;
+                        if (expectedEncoder) {
+                            const modes = voice.getVideoPipelineCapabilities().observedEncoderModes;
+                            log("observed encoder modes:", JSON.stringify(modes));
+                            videoOk = videoOk && [[640, 360], [1280, 720]].every(([width, height]) => modes.some(mode =>
+                                mode.codec === VIDEO && mode.backend === expectedEncoder && mode.width === width &&
+                                mode.height === height && mode.configuredFps === 30 && mode.inputFormat === "i420"));
+                        }
                         log("native logs in", workDir);
                         if (!NO_DESTROY) conn.destroy();
                         // a stream connection sends no microphone, only soundshare
                         const speaking = VAD_THRESHOLD < 0 && !SCREEN_NODE && !GOLIVE_CAMERA;
                         const ok = videoOk && counts.decryptFail === 0 && (speaking ? inbound?.packetsReceived > 0 : true);
-                        setTimeout(() => process.exit(ok ? 0 : 1), 300);
+                        setTimeout(() => {
+                            if (WATCH_RESOURCES && !NO_DESTROY) log("resources after destroy:", JSON.stringify(sampleResources()));
+                            process.exit(ok ? 0 : 1);
+                        }, 300);
                     });
                 }, SECONDS * 1000);
             });

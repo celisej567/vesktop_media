@@ -55,32 +55,41 @@ Decoders are found by **name** (`h264`, `hevc`), not by codec id: the ids are no
 is HEVC in FFmpeg 4 and another codec in later ones). The decoder uses slice threads (frame threads add a frame of
 latency) and `low_delay`.
 
+The bundled decoder can use a GPU per incoming stream. On Linux it attempts CUDA/NVDEC and VA-API. The Windows
+bundle attempts D3D11VA and CUDA. Device initialization and the first successful download are logged separately.
+Small or unknown resolutions start in software. Automatic mode keeps video up to 720p around 30 fps
+on software, using the RTP clock. Above 720p or at higher rates above 320×240, it can try hardware once at a
+keyframe. Set `VESKTOP_MEDIA_DECODER=software` to disable this or `VESKTOP_MEDIA_DECODER=hardware` to try hardware at
+configuration. A hardware error opens a software decoder for the same codec, resuming from a keyframe.
+Decoded surfaces are downloaded before delivery. Compatible CPU I420 planes can be shared with libwebrtc by
+retaining a reference to the AVFrame.
+
 ## Frame sinks: from the decoder to the screen
 
 ```
-decoder ─► RemoteVideoSink ─► VideoSinks::Deliver(streamId)
-                                   │ one frame in flight; I420 → RGBA (libyuv) into an ImageData
-                                   ▼
-               setVideoOutputSink callback (JS thread)
-                                   │
-           Vesktop preload: hookVideoSinks ─► VideoFrame("RGBX") ─► main world
-                                   │
-           renderer: createDiscordStream ─► MediaStreamTrackGenerator ─► MediaStream ─► <video>
+decoder → RemoteVideoSink → VideoSinks::Deliver(streamId)
+                               ├─ packed I420 → VideoFrame("I420")
+                               └─ ImageData  → VideoFrame("RGBX") for a direct sink using RGBA
+                                                         ↓
+                                renderer → MediaStreamTrackGenerator → MediaStream
 ```
 
-* `VideoSinks` keeps **one frame in flight per stream id**: after delivering a frame it waits for
-  `signalVideoOutputSinkReady(streamId)` before converting the next one. A slow consumer (a hidden tab, a busy
-  renderer) makes the module drop frames instead of queueing them.
-* Frames are converted to RGBA and written into an `ImageData` made by the allocator `index.js` registered, so JS
-  gets an object it can draw directly.
-* Discord's JS asks for "direct" sinks and renders them with `window.createDiscordStream`, which only exists in the
-  official client's own Electron build. Vesktop's preload replaces that: `hookVideoSinks` turns the direct sink
-  functions into the callback sink, wraps each RGBA frame in a `VideoFrame` (whose ownership passes through the
-  context bridge without a copy) and hands it to the main world, where `createDiscordStream`
-  (`src/renderer/patches/nativeVoice.ts`) writes it into a `MediaStreamTrackGenerator` and returns a `MediaStream`.
-  It also drops frames when more than two are pending.
-* `getNextVideoOutputFrame(streamId)` (previews, screenshots) is another callback sink on the same stream id, added
-  by `index.js` next to the direct one.
-* Our own previews (camera in the settings, one's own stream) use the same sinks: the camera's frame source delivers
-  to the device guid, the desktop source to the stream's ssrc. A preview sink on a camera's guid is also what starts
-  the camera for the settings page ([07](07-capture.md)).
+* `VideoSinks` keeps one frame in flight per stream id. The consumer returns credit with
+  `signalVideoOutputSinkReady(streamId)`. A busy renderer leads to dropped frames.
+* `setVideoOutputSink` still produces RGBA ImageData for `getNextVideoOutputFrame`, previews and screenshots.
+* Vesktop's preload uses `setPlanarVideoOutputSink` when only the direct sink is attached. The callback
+  receives packed I420 or NV12 with an explicit `format`, in a JS-owned typed array. Compatible NV12 surfaces
+  keep their Y and interleaved UV planes through delivery. If Chromium rejects NV12, the preload re-registers
+  that sink with `setI420VideoOutputSink`, then switches to RGBA if I420 fails.
+* On Linux, `VESKTOP_MEDIA_PROBE_DMABUF=1` probes VA-API DMA-BUF export on the first surface of each incoming
+  hardware decoder session. The probe logs the descriptor format and modifier and releases its fds. It leaves the
+  frame on the regular CPU delivery path. `getVideoPipelineCapabilities()` reports the probe and success counters.
+* The same API reports `observedReadbackFormats` for each codec and hardware backend. The list starts empty and
+  records successful readback formats before sink conversion, for example `p010le` even when the sink receives I420.
+* The main world feeds VideoFrames to MediaStreamTrackGenerator and limits the pending writes. Camera and
+  desktop previews use the camera guid or stream SSRC as the sink id.
+
+With `VESKTOP_MEDIA_DECODER_TIMING=1`, the decoder logs aggregate time and call counts when a backend closes.
+`send` covers FFmpeg packet submission. `receive` covers frame retrieval, including the CPU transfer and any
+enabled DMA-BUF probe on a hardware backend. `wrap` covers constructing the libwebrtc buffer, including format
+conversion if needed. The log excludes JS delivery and Chromium rendering.
