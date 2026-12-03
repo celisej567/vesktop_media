@@ -641,6 +641,7 @@ public:
         else
 #endif
             rc = backend_->kind == Kind::Vaapi ? api_->av_vesktop_vaapi_send(ctx_, frame_) : api_->avcodec_send_frame(ctx_, frame_);
+        if (rc == 0) contextHasFrames_ = true;
         if (timingEnabled_) {
             timing_.convertUs += convertUs;
             timing_.sendUs += ElapsedUs(sendStart);
@@ -807,9 +808,14 @@ private:
                         static_cast<unsigned long long>(timing_.acceptedI420Bytes));
             timing_ = {};
         }
-        int rc = backend_->kind == Kind::Vaapi ? api_->av_vesktop_vaapi_send(ctx_, nullptr) : api_->avcodec_send_frame(ctx_, nullptr);
-        if (rc >= 0 && packet_)
-            for (int i = 0; i < 64 && api_->avcodec_receive_packet(ctx_, packet_) == 0; i++) api_->av_packet_unref(packet_);
+        // A resize can replace a freshly opened context before its first frame.
+        // FFmpeg 7.1 VA-API dereferences pic_end when draining an empty queue.
+        if (contextHasFrames_) {
+            int rc = api_->avcodec_send_frame(ctx_, nullptr);
+            if (rc >= 0 && packet_)
+                for (int i = 0; i < 64 && api_->avcodec_receive_packet(ctx_, packet_) == 0; i++) api_->av_packet_unref(packet_);
+            contextHasFrames_ = false;
+        }
         api_->avcodec_free_context(&ctx_);
     }
 
@@ -924,6 +930,7 @@ private:
     Clock::time_point cudaRetryAt_{};
     int nativeWidth_ = 0, nativeHeight_ = 0;
     void* ctx_ = nullptr;
+    bool contextHasFrames_ = false;
     void* frame_ = nullptr;
     void* packet_ = nullptr;
     webrtc::EncodedImageCallback* callback_ = nullptr;
