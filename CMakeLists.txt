@@ -9,7 +9,9 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 set(VV_DEPS_DIR "${CMAKE_BINARY_DIR}/deps" CACHE PATH "mlspp + libdave install prefix (scripts/build.sh)")
 set(VV_NODE_MODULES "${CMAKE_SOURCE_DIR}/node_modules")
-if(NOT EXISTS "${VV_NODE_MODULES}/node-addon-api")
+if(NOT EXISTS "${VV_NODE_MODULES}/node-addon-api/napi.h" OR
+   NOT EXISTS "${VV_NODE_MODULES}/node-api-headers/include/node_api.h" OR
+   (WIN32 AND NOT EXISTS "${VV_NODE_MODULES}/node-api-headers/def/node_api.def"))
     set(VV_NODE_MODULES "${CMAKE_SOURCE_DIR}/../../node_modules") # Vesktop's (hoisted)
 endif()
 

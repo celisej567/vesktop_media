@@ -37,8 +37,18 @@ if (-not $env:VCToolsInstallDir) {
 $llvm = Join-Path $env:ProgramFiles 'LLVM\bin'
 if (Test-Path (Join-Path $llvm 'clang-cl.exe')) { $env:Path = "$llvm;$env:Path" }
 
-if (-not (Test-Path node_modules\node-addon-api) -and -not (Test-Path ..\..\node_modules\node-addon-api)) {
-    Run pnpm install --ignore-workspace
+# This submodule is excluded from Vesktop's pnpm workspace. A transitive
+# node-addon-api at the repo root does not supply node-api-headers' import definition.
+function Test-NodeHeaders([string]$modules) {
+    return (Test-Path "$modules\node-addon-api\napi.h" -PathType Leaf) -and
+        (Test-Path "$modules\node-api-headers\include\node_api.h" -PathType Leaf) -and
+        (Test-Path "$modules\node-api-headers\def\node_api.def" -PathType Leaf)
+}
+if (-not (Test-NodeHeaders 'node_modules') -and -not (Test-NodeHeaders '..\..\node_modules')) {
+    Run pnpm.cmd install --ignore-workspace --frozen-lockfile --prod=false
+}
+if (-not (Test-NodeHeaders 'node_modules') -and -not (Test-NodeHeaders '..\..\node_modules')) {
+    throw 'Missing Node-API development headers or def/node_api.def after installing vesktop_media dependencies.'
 }
 
 if (-not (Test-Path "$TP\webrtc\lib\webrtc.lib")) {
