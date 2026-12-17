@@ -4,7 +4,7 @@ Open reimplementation of Discord's native media engine (`discord_voice.node`) fo
 API, so Discord's web client running in Vesktop can use it as `MediaEngineNative`. It is built as
 `vesktop_media.node` and ships with Vesktop (see [Using it with Vesktop](#using-it-with-vesktop)).
 
-The engine runs on Linux and Windows 10 (2004+) / 11. Windows software video and desktop capture were exercised in
+This engine runs on Linux and Windows 10 (2004+) / 11. Windows software video and desktop capture were exercised in
 a VM. GPU support varies by codec and device. See [Windows build and capture](docs/11-windows.md) and
 [video receive](docs/06-video-receive.md).
 * **Voice:** transport (all 7 encryption modes), DAVE end-to-end encryption, Opus, the processing chain, VAD, the
