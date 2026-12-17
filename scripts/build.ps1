@@ -52,14 +52,34 @@ if (-not (Test-NodeHeaders 'node_modules') -and -not (Test-NodeHeaders '..\..\no
 }
 
 if (-not (Test-Path "$TP\webrtc\lib\webrtc.lib")) {
-    Write-Host "== fetching prebuilt libwebrtc $WebrtcBuild"
-    New-Item -ItemType Directory -Force "$TP\webrtc-dl" | Out-Null
-    $zip = "$TP\webrtc-dl\webrtc.zip"
-    Run curl.exe -fL -o $zip "https://github.com/shiguredo-webrtc-build/webrtc-build/releases/download/$WebrtcBuild/webrtc.windows_x86_64.zip"
-    Remove-Item -Recurse -Force "$TP\webrtc-x", "$TP\webrtc" -ErrorAction SilentlyContinue
-    Run tar.exe -xf $zip -C (New-Item -ItemType Directory -Force "$TP\webrtc-x").FullName
-    Move-Item "$TP\webrtc-x\webrtc" "$TP\webrtc"
-    Remove-Item -Recurse -Force "$TP\webrtc-x", $zip
+    $cache = Join-Path $TP 'webrtc-dl'
+    $zip = Join-Path $cache 'webrtc.windows_x86_64.zip'
+    $sha256 = '783ff9da42a3c6df5f906572c1a9b8324f049242c8c71e2de62f740617c2c8ba'
+    if ($env:VESKTOP_WEBRTC_ARCHIVE) {
+        $zip = (Resolve-Path -LiteralPath $env:VESKTOP_WEBRTC_ARCHIVE).Path
+    } elseif (-not (Test-Path -LiteralPath $zip -PathType Leaf)) {
+        Write-Host "== fetching prebuilt libwebrtc $WebrtcBuild"
+        New-Item -ItemType Directory -Force $cache | Out-Null
+        $download = Join-Path $cache ([IO.Path]::GetRandomFileName())
+        try {
+            Run curl.exe -fL -o $download "https://github.com/shiguredo-webrtc-build/webrtc-build/releases/download/$WebrtcBuild/webrtc.windows_x86_64.zip"
+            if ((Get-FileHash -LiteralPath $download).Hash -ne $sha256) { throw 'Downloaded libwebrtc ZIP failed SHA-256 verification' }
+            Move-Item -LiteralPath $download -Destination $zip
+        } finally {
+            Remove-Item -LiteralPath $download -Force -ErrorAction SilentlyContinue
+        }
+    }
+    if ((Get-FileHash -LiteralPath $zip).Hash -ne $sha256) { throw "Wrong libwebrtc ZIP for $WebrtcBuild at $zip" }
+    $stage = New-Item -ItemType Directory -Path (Join-Path $TP ([IO.Path]::GetRandomFileName()))
+    try {
+        Run tar.exe -xf $zip -C $stage.FullName
+        $sdk = Join-Path $stage.FullName 'webrtc'
+        if (-not (Test-Path "$sdk\lib\webrtc.lib" -PathType Leaf)) { throw 'Windows libwebrtc library missing from archive' }
+        if (Test-Path "$TP\webrtc") { Remove-Item -Recurse -Force "$TP\webrtc" }
+        Move-Item -LiteralPath $sdk -Destination "$TP\webrtc"
+    } finally {
+        Remove-Item -LiteralPath $stage.FullName -Recurse -Force
+    }
 }
 
 function Fetch([string]$dir, [string]$url, [string]$commit) {

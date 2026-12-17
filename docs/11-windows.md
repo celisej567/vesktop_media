@@ -130,3 +130,24 @@ with a silent virtual sound card (QEMU `intel-hda` with `audiodev none`).
 
 The Go Live modal and the stream settings in Vesktop's UI on Windows (needs a Discord login); real cameras and real
 microphones; NVENC (needs an NVIDIA GPU); AMF (needs an AMD GPU); several screens; HDR.
+
+## Exclusive fullscreen capture
+
+From the Vesktop checkout after a Windows build, run in an interactive desktop session with the primary display first:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\packages\vesktop_media\scripts\test-fullscreen.ps1
+```
+
+The runner compiles a D3D11 test source with MSVC, then tests screen 0 and the source HWND in borderless and DXGI
+fullscreen modes. Leave the window focused. Each case sends VP8 through the local fake SFU and checks the moving
+bar in decoded RGBA frames. The test fails on loss of focus, unexpected DXGI state, missing markers or frozen video.
+The printed temporary directory contains per-case logs. Use `-Module` for another .node build and `-Electron` for a
+specific Electron runtime. The runner uses Node.js if Electron is absent. Fullscreen optimizations and virtual display
+drivers can affect presentation even when DXGI reports fullscreen. Repeat on the affected GPU for driver-specific issues.
+
+Additional tests use Direct3D 9 with Windowed=FALSE and a discard swap chain, like older fullscreen games.
+The driver selects the refresh rate. The source checks the actual desktop dimensions during presentation.
+When Windows lists no lower modes, the test explicitly requests 1024x768 and 800x600 and reports the HRESULT
+if the driver rejects them. After device release the runner checks resolution, refresh rate and color depth,
+attempts recovery on mismatch and stops if recovery fails.

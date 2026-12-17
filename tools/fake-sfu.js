@@ -61,6 +61,7 @@ const WANTS_LATE = args.includes("--wants-late");
 const JS_INACTIVE = args.includes("--js-inactive");
 // --screen <node>: Go Live (stream connection) from that PipeWire node instead of the portal pick
 const SCREEN_NODE = opt("--screen");
+const fullscreenMarker = args.includes("--fullscreen-marker") ? require("./fullscreen-marker.js") : null;
 const SCREEN_1080P = SCREEN_NODE && process.env.VESKTOP_MEDIA_TEST_SCREEN_1080P === "1";
 const RESIZE_SCREEN = process.env.VESKTOP_MEDIA_TEST_RESIZE_SCREEN === "1";
 if (RESIZE_SCREEN && !SCREEN_1080P) throw new Error("Screen resize test requires the 1080p screen mode");
@@ -525,6 +526,7 @@ sock.bind(0, "127.0.0.1", () => {
                     setSink(streamId, image => {
                         const receivedAt = EMIT_PACKED_FRAMES ? sampleClock() : 0;
                         output.frames++;
+                        if (output === video) fullscreenMarker?.observe(image);
                         if (DUMP_FRAME && output === video) video.last = { width: image.width, height: image.height, data: Buffer.from(image.data) };
                         output.size = `${image.width}x${image.height}`;
                         if (RESIZE_SCREEN && output === video) {
@@ -929,6 +931,7 @@ sock.bind(0, "127.0.0.1", () => {
                                 mode.codec === VIDEO && mode.backend === expectedEncoder && mode.width === width &&
                                 mode.height === height && mode.configuredFps === 30 && mode.inputFormat === "i420"));
                         }
+                        if (fullscreenMarker) videoOk = fullscreenMarker.verify() && videoOk;
                         log("native logs in", workDir);
                         if (!NO_DESTROY) conn.destroy();
                         // a stream connection sends no microphone, only soundshare

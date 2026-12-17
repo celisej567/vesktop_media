@@ -1,4 +1,4 @@
-# FFmpeg for Windows (scripts/build-ffmpeg.sh builds our own on Linux): a pinned GPL shared build by BtbN
+# FFmpeg for Windows (scripts/build-ffmpeg.sh builds our own on Linux): a pinned GPL shared build by Gyan
 # (FFmpeg 8.1 with x264, x265 and NVENC), checked against its SHA-256. avcodec, avutil and the DLLs they import go to
 # third_party\ffmpeg-win\bin and ship next to the module, which loads them from there only (video/ffmpeg.cc).
 # A DLL binds its imports to the DLL it names, so these never mix with Electron's own ffmpeg.dll.
@@ -7,9 +7,9 @@ $ProgressPreference = 'SilentlyContinue'
 $Root = Split-Path -Parent $PSScriptRoot
 $Dir = Join-Path $Root 'third_party\ffmpeg-win'
 
-$Release = 'autobuild-2026-11-21-12-37'
-$Name = 'ffmpeg-n8.1.3-39-g660b5aa7db-win64-gpl-shared-8.1'
-$Sha256 = 'c539b8e0ade5cf0f3ce7368eceb9edf22cb065bbc69b3198e1887f863f67126f'
+$Release = '8.1.2'
+$Name = 'ffmpeg-8.1.2-full_build-shared'
+$Sha256 = '274923c68904a9b76c73b908f57923dafba81155856cd742138515ded570d066'
 
 $shimSource = Join-Path $PSScriptRoot 'vesktop_hw_decode.c'
 $shim = Join-Path $Dir 'bin\vesktop_hw_decode.dll'
@@ -30,8 +30,8 @@ if ($env:VESKTOP_FFMPEG_ARCHIVE) {
     }
 }
 if (-not (Test-Path $zip) -or (Get-FileHash $zip -Algorithm SHA256).Hash -ne $Sha256) {
-    & curl.exe -fL -o $zip "https://github.com/BtbN/FFmpeg-Builds/releases/download/$Release/$Name.zip"
-    if ($LASTEXITCODE -ne 0) { throw "cannot download $Name (BtbN keeps autobuilds for a while only: pick a newer one)" }
+    & curl.exe -fL -o $zip "https://github.com/GyanD/codexffmpeg/releases/download/$Release/$Name.zip"
+    if ($LASTEXITCODE -ne 0) { throw "cannot download $Name from the pinned Gyan release" }
 }
 if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $Sha256) { throw "$Name.zip: SHA-256 does not match" }
 Remove-Item -Recurse -Force "$Dir\x", "$Dir\bin", "$Dir\tools" -ErrorAction SilentlyContinue
