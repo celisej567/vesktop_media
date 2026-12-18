@@ -57,6 +57,7 @@ public:
 
     // JS API (JS thread)
     void SetTransportOptions(const json& options);
+    void SetAvSyncEnabled(const std::string& userId, bool enabled);
     void SetSelfMute(bool mute);
     void SetSelfDeafen(bool deaf);
     void MergeUsers(const json& users);
@@ -234,6 +235,8 @@ private:
     int voiceBitrate_ = 64000;
     int audioBitrateOverride_ = 0; // Vesktop extension (vesktopAudioBitrate), wins over encodingVoiceBitRate
     bool fec_ = true;
+    bool dtx_ = false;
+    std::set<std::string> avSyncDisabled_; // worker only, can precede mergeUsers
     int minimumJitterMs_ = 0;
     json videoDecoders_;
     json videoDecoderPreferences_ = json::object(); // worker: keyed by RTP video SSRC

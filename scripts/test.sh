@@ -61,6 +61,7 @@ check "dave|secure frames|summary" --seconds 2 --dave-reset
 # video receive: a test clip as a remote camera must come out of the video sink (needs the ffmpeg CLI to
 # encode the clips; H.265 also needs a system libavcodec with HEVC, Electron's libffmpeg has none)
 if command -v ffmpeg > /dev/null; then
+    check "inbound video|video sink|summary" --seconds 3 --recv-video VP8 --stream-sync
     for codec in VP8 H264 H265; do
         echo "== receive $codec video"
         check "inbound video|video sink" --seconds 3 --recv-video $codec

@@ -604,7 +604,16 @@ sock.bind(0, "127.0.0.1", () => {
                     id: "333", ssrc: REMOTE_SSRC + 1, videoSsrc: SECOND_VIDEO_SSRC, videoSsrcs: [SECOND_VIDEO_SSRC],
                     rtxSsrc: SECOND_VIDEO_SSRC + 1, mute: false, volume: 1
                 });
+                if (args.includes("--stream-sync")) {
+                    conn.setAvSyncEnabled("222", false);
+                    conn.setTransportOptions({ dtx: true });
+                }
                 conn.mergeUsers(users);
+                if (args.includes("--stream-sync")) {
+                    conn.setAvSyncEnabled("222", true);
+                    conn.setAvSyncEnabled("222", false);
+                    conn.setTransportOptions({ dtx: false });
+                }
                 conn.setTransportOptions({
                     audioEncoder: { type: 120, name: "opus", freq: 48000, pacsize: 960, channels: 1, rate: 64000 },
                     audioDecoders: [{ type: 120, name: "opus", freq: 48000, channels: 2, params: { stereo: "1" } }],
@@ -932,6 +941,14 @@ sock.bind(0, "127.0.0.1", () => {
                                 mode.height === height && mode.configuredFps === 30 && mode.inputFormat === "i420"));
                         }
                         if (fullscreenMarker) videoOk = fullscreenMarker.verify() && videoOk;
+                        if (args.includes("--stream-sync")) {
+                            const trace = fs.readFileSync(path.join(workDir, "vesktop_media.log"), "utf8");
+                            if (!/receiver AV sync 0.*receiver AV sync 1.*receiver AV sync 0/s.test(trace) ||
+                                !/audio send stream: [^\n]*dtx 1.*audio send stream: [^\n]*dtx 0/s.test(trace)) {
+                                log("Missing receiver AV sync or Opus DTX transition");
+                                videoOk = false;
+                            }
+                        }
                         log("native logs in", workDir);
                         if (!NO_DESTROY) conn.destroy();
                         // a stream connection sends no microphone, only soundshare

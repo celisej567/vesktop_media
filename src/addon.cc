@@ -149,6 +149,7 @@ private:
 
     CONN_METHOD(Destroy, c->Destroy())
     CONN_METHOD(SetTransportOptions, c->SetTransportOptions(ToJson(Arg(info, 0))))
+    CONN_METHOD(SetAvSyncEnabled, c->SetAvSyncEnabled(ToStr(Arg(info, 0)), ToBool(Arg(info, 1))))
     CONN_METHOD(SetSelfMute, c->SetSelfMute(ToBool(Arg(info, 0))))
     CONN_METHOD(SetSelfDeafen, c->SetSelfDeafen(ToBool(Arg(info, 0))))
     CONN_METHOD(MergeUsers, c->MergeUsers(ToJson(Arg(info, 0))))
@@ -384,7 +385,7 @@ Napi::Function VoiceConnectionWrap::Define(Napi::Env env, const char* name, bool
             // video, Go Live; spatial audio, A/V sync, clips and replay are stubs
             stub("setUserPosition"),
             InstanceMethod("setDisableLocalVideo", &W::SetDisableLocalVideo),
-            stub("setAvSyncEnabled"),
+            InstanceMethod("setAvSyncEnabled", &W::SetAvSyncEnabled),
             InstanceMethod("setVideoBroadcast", &W::SetVideoBroadcast),
             InstanceMethod("setDesktopSource", &W::SetDesktopSourceLegacy),
             InstanceMethod("setDesktopSourceWithOptions", &W::SetDesktopSourceWithOptions),

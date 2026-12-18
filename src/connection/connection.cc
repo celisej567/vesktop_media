@@ -446,7 +446,7 @@ void Connection::ConfigureSendStream()
     webrtc::SdpAudioFormat format("opus", 48000, 2,
                                   {{"stereo", channels == 2 ? "1" : "0"},
                                    {"useinbandfec", fec_ ? "1" : "0"},
-                                   {"usedtx", "0"},
+                                   {"usedtx", dtx_ ? "1" : "0"},
                                    {"maxaveragebitrate", std::to_string(bitrate)}});
     config.send_codec_spec = webrtc::AudioSendStream::Config::SendCodecSpec(payloadType, format);
     config.send_codec_spec->target_bitrate_bps = bitrate;
@@ -458,7 +458,7 @@ void Connection::ConfigureSendStream()
     } else {
         sendStream_->Reconfigure(config, nullptr);
     }
-    VV_LOGI("conn", "audio send stream: ssrc %u pt %d channels %d bitrate %d fec %d", ssrc_, payloadType, channels, bitrate, fec_);
+    VV_LOGI("conn", "audio send stream: ssrc %u pt %d channels %d bitrate %d fec %d dtx %d", ssrc_, payloadType, channels, bitrate, fec_, dtx_);
 }
 
 void Connection::UpdateReceiveStream(RemoteUser& user)
@@ -482,7 +482,7 @@ void Connection::UpdateReceiveStream(RemoteUser& user)
     if (decoders.empty()) decoders.emplace(kAudioPayloadType, webrtc::SdpAudioFormat("opus", 48000, 2, {{"stereo", "1"}}));
     config.decoder_map = std::move(decoders);
     config.frame_decryptor = user.decryptor;
-    config.sync_group = user.id; // lip sync with the user's video
+    if (!avSyncDisabled_.count(user.id)) config.sync_group = user.id;
 
     user.stream = call_->CreateAudioReceiveStream(std::move(config));
     user.stream->Start();
@@ -703,7 +703,7 @@ void Connection::SetTransportOptions(const json& o)
     }
 
     bool hasStreamOptions = false;
-    for (auto* key : {"audioEncoder", "encodingVoiceBitRate", "vesktopAudioBitrate", "fec", "audioDecoders",
+    for (auto* key : {"audioEncoder", "encodingVoiceBitRate", "vesktopAudioBitrate", "fec", "dtx", "audioDecoders",
                       "videoDecoders", "vesktopVideoDecoderPreferences", "minimumJitterBufferLevel"})
         hasStreamOptions |= o.contains(key);
     if (hasStreamOptions) {
@@ -725,6 +725,11 @@ void Connection::SetTransportOptions(const json& o)
                 sendChanged |= b != audioBitrateOverride_;
                 audioBitrateOverride_ = b;
                 VV_LOGI("conn", "audio bitrate override: %d", b);
+            }
+            if (o.contains("dtx")) {
+                bool dtx = Get(o, "dtx", dtx_);
+                sendChanged |= dtx != dtx_;
+                dtx_ = dtx;
             }
             if (o.contains("fec")) {
                 bool f = Get(o, "fec", fec_);
@@ -760,6 +765,23 @@ void Connection::SetTransportOptions(const json& o)
         });
     }
     SetVideoSendOptions(o);
+}
+
+void Connection::SetAvSyncEnabled(const std::string& userId, bool enabled)
+{
+    if (userId.empty()) return;
+    Engine::Get().Worker()->PostTask([this, userId, enabled] {
+        std::lock_guard lock(usersMutex_);
+        if (enabled) {
+            if (!avSyncDisabled_.erase(userId)) return;
+        } else if (!avSyncDisabled_.insert(userId).second) return;
+
+        // Keep video in its original group and detach/rejoin audio without restarting either decoder.
+        auto it = users_.find(userId);
+        if (call_ && it != users_.end() && it->second.stream)
+            call_->OnUpdateSyncGroup(*it->second.stream, enabled ? userId : std::string{});
+        VV_LOGI("conn", "receiver AV sync %d (%s)", enabled, context_.c_str());
+    });
 }
 
 void Connection::SetSelfMute(bool mute)
@@ -819,6 +841,7 @@ void Connection::DestroyUser(const std::string& userId)
     dave_->DestroyUser(userId);
     Engine::Get().Worker()->PostTask([this, userId] {
         std::lock_guard lock(usersMutex_);
+        avSyncDisabled_.erase(userId);
         auto it = users_.find(userId);
         if (it == users_.end()) return;
         DestroyReceiveStream(it->second);
